@@ -1,6 +1,10 @@
 # Deploy CodeProof on GitHub Pages
 
-The published site is the `docs/` folder. The workflow reconstructs the exact vendored TypeScript compiler from tracked, checksummed chunks before testing or publishing.
+The published site is the `docs/` folder. Before testing or publishing, the workflow:
+
+- reconstructs the exact vendored TypeScript compiler from tracked, checksummed chunks;
+- restores the TypeScript standard-library declarations and the Pyodide 0.28.3 core runtime from pinned npm tarballs, verified by sha512 integrity and per-file SHA-256;
+- checks that `docs/sandbox/run.html` pins the current SHA-256 of its bootstrap script in its Content-Security-Policy.
 
 1. Push the repository to the `main` branch.
 2. In **Settings → Pages**, set **Source → GitHub Actions**.
@@ -13,16 +17,21 @@ No npm, frontend framework build, database or server environment variables are r
 
 ```bash
 node scripts/restore-vendor.mjs
+node scripts/fetch-pinned-assets.mjs
+node scripts/build-sandbox-page.mjs --check
 node --test tests/*.test.mjs
+node --test --test-concurrency=1 tests/e2e/browser.e2e.mjs
 node docs/integrations/cli.mjs
 node scripts/generate-sbom.mjs --check
 node scripts/audit-supply-chain.mjs
 python3 -m http.server 8000 --directory docs
 ```
 
-The browser environment is local-first. Initial Python syntax checking or Python execution downloads Pyodide over HTTPS from a pinned CDN release; JS/TS inspection and JS execution use local assets. For genuinely hostile code, do **not** rely on browser iframe isolation as a hardened OS sandbox. For team integration, use Team & CI to download a portable workflow kit.
+The browser environment is local-first. Every runtime asset, including Pyodide, is served from the same origin as the app; the application page's Content-Security-Policy only allows requests to that origin, and the sandbox page allows none. Untrusted code runs in an opaque-origin `<iframe sandbox="allow-scripts">` worker with deadlines. For genuinely hostile code, do **not** rely on browser iframe isolation as a hardened OS sandbox. For team integration, use Team & CI to download a portable workflow kit.
 
-AI authorship intentionally returns inconclusive, not a fabricated probabilistic attribution.
+If you change the bootstrap script in `docs/assets/sandbox.mjs`, regenerate the sandbox page with `node scripts/build-sandbox-page.mjs`; the check step fails otherwise.
+
+The authorship view is a secondary heuristic estimate. It defaults to Indeterminate and never produces a probability.
 
 ## Supply-chain checks
 

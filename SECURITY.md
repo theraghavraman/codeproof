@@ -12,4 +12,4 @@ Please include the affected version/commit, reproduction steps, impact, and any 
 
 ## Safe-use boundaries
 
-CodeProof is a browser-first static analysis and convenience testing tool, **not a hardened hostile-code execution service**. JavaScript runs in a browser sandbox; Python runtime mode downloads the pinned Pyodide build from jsDelivr and is experimental. Do not submit adversarial code containing secrets, and do not treat a clean report as proof that code is secure. For hostile workloads, use a separately isolated microVM/container runner.
+CodeProof is a browser-first static analysis and convenience testing tool, **not a hardened hostile-code execution service**. Untrusted JavaScript and Python run in an opaque-origin sandbox iframe whose Content-Security-Policy blocks all network access. The pinned Pyodide build is served from this site and checked against SHA-256 digests before use; Python execution is experimental. Do not submit adversarial code containing secrets, and do not treat a clean report as proof that code is secure. For hostile workloads, use a separately isolated microVM/container runner.
