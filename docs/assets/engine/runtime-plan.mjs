@@ -3,6 +3,7 @@
 import { generateCases } from './testgen.mjs';
 import { isTestPath } from './detect.mjs';
 import { basename } from './paths.mjs';
+import { regressionTestFor } from './regression.mjs';
 
 export const RUNTIME_LIMITS = Object.freeze({ maxTestFiles: 60, maxProbeFunctions: 40, maxCasesPerFunction: 8, maxLoadModules: 120, testFileDeadlineMs: 8000, perTestTimeoutMs: 2000, probeDeadlineMs: 5000, loadDeadlineMs: 4000, pythonJobDeadlineMs: 15000, totalBudgetMs: 150000 });
 
@@ -120,7 +121,7 @@ const ALWAYS_DEFECT = new Set(['ReferenceError', 'NameError', 'UnboundLocalError
 const fmtArgs = args => args.map(a => (a === undefined ? 'undefined' : JSON.stringify(a)?.slice(0, 80) ?? String(a))).join(', ');
 
 // Converts raw runtime outcomes into registry findings and runtime summaries.
-export function interpretRuntime(results, { localPythonModules = new Set() } = {}) {
+export function interpretRuntime(results, { localPythonModules = new Set(), moduleNames = {} } = {}) {
   const findings = [], tests = [], probes = [], loads = [], blocked = [], observations = [], compile = { total: 0, compiled: 0, failed: 0 };
   let timeouts = 0;
   for (const r of results) {
@@ -148,7 +149,7 @@ export function interpretRuntime(results, { localPythonModules = new Set() } = {
       for (const m of r.modules || []) {
         const reason = m.ok ? null : envReason(m.error);
         loads.push({ engine: r.engine, path: m.path, ok: m.ok, blockedReason: reason, error: m.error ? `${m.error.name}: ${m.error.message}` : null });
-        if (!m.ok && !reason && m.error) findings.push({ rule: 'RUNTIME_MODULE_LOAD', title: `Module throws while loading: ${m.error.name}`, category: 'runtime', severity: 'high', verification: 'confirmed-runtime', confidence: 'medium', file: m.error.file || m.path, line: m.error.line || 1, affected: [...new Set([m.path, m.error.file].filter(Boolean))], column: 1, rootCause: `${m.error.name}: ${m.error.message}`, trigger: `Import ${m.path}.`, reproduction: [`Import ${m.path} (and its local dependencies) in a fresh JavaScript/Python environment without network access.`], actual: `${m.error.name}: ${m.error.message}`, suggestion: 'Fix the top-level code that throws; if it depends on host APIs, guard that access.', analyzer: 'sandbox-module-loader', evidence: m.error.stack ? [m.error.stack] : [] });
+        if (!m.ok && !reason && m.error) findings.push({ rule: 'RUNTIME_MODULE_LOAD', title: `Module throws while loading: ${m.error.name}`, category: 'runtime', severity: 'high', verification: 'confirmed-runtime', confidence: 'medium', file: m.error.file || m.path, line: m.error.line || 1, affected: [...new Set([m.path, m.error.file].filter(Boolean))], column: 1, rootCause: `${m.error.name}: ${m.error.message}`, trigger: `Import ${m.path}.`, reproduction: [`Import ${m.path} (and its local dependencies) in a fresh JavaScript/Python environment without network access.`], actual: `${m.error.name}: ${m.error.message}`, suggestion: 'Fix the top-level code that throws; if it depends on host APIs, guard that access.', analyzer: 'sandbox-module-loader', evidence: m.error.stack ? [m.error.stack] : [], regressionTest: regressionTestFor({ kind: 'load', engine: r.engine, entry: m.path, module: moduleNames[m.path], findingRule: 'RUNTIME_MODULE_LOAD' }) });
         if (reason) blocked.push({ engine: r.engine, type: 'load', path: m.path, reason });
       }
       if (r.status === 'timeout') blocked.push({ engine: r.engine, type: 'load', path: r.lastStarted, reason: `Module loading exceeded ${r.deadlineMs} ms.` });
@@ -191,14 +192,15 @@ export function interpretRuntime(results, { localPythonModules = new Set() } = {
         if (!grouped.has(key)) grouped.set(key, { kind: 'error', c, kase, count: 1, always }); else grouped.get(key).count++;
       }
       if (exercised) job.exercised = true;
+      const testTarget = { engine: r.engine, entry: job.entry, module: job.module, functionName: job.functionName, exportName: job.exportName };
       for (const g of grouped.values()) {
         const call = `${job.functionName}(${fmtArgs(g.kase.args)})`;
         const base = { file: job.entry, line: job.fnLine || 1, column: 1, analyzer: 'generated-input-probe', trigger: call, reproduction: [`Load ${job.entry} in the sandbox.`, `Call ${call}.`, `Inputs generated deterministically from seed "${job.seed}" (${g.kase.rationale}).`] };
         if (g.kind === 'timeout') { findings.push({ ...base, rule: 'RUNTIME_PROBE_TIMEOUT', title: `${job.functionName} did not finish within ${job.deadlineMs} ms`, category: 'performance', severity: 'medium', verification: 'potential', rootCause: `The call ${call} exceeded the sandbox time limit; this may be an infinite loop or very slow path for this input.`, actual: 'No result before the deadline; the worker was terminated.', suggestion: 'Check loop termination conditions for this input.' }); continue; }
-        if (g.kind === 'nan') { findings.push({ ...base, rule: 'RUNTIME_NAN_RESULT', title: `${job.functionName} returns NaN for finite inputs`, category: 'logic', severity: 'medium', verification: 'potential', confidence: 'medium', rootCause: `${call} returned NaN although every numeric input was finite. NaN usually comes from 0/0, arithmetic on undefined, or averaging an empty collection.`, actual: 'NaN', suggestion: 'Handle the boundary (for example an empty input or zero divisor) explicitly, or document that NaN is intended.' }); continue; }
+        if (g.kind === 'nan') { findings.push({ ...base, rule: 'RUNTIME_NAN_RESULT', title: `${job.functionName} returns NaN for finite inputs`, category: 'logic', severity: 'medium', verification: 'potential', confidence: 'medium', rootCause: `${call} returned NaN although every numeric input was finite. NaN usually comes from 0/0, arithmetic on undefined, or averaging an empty collection.`, actual: 'NaN', suggestion: 'Handle the boundary (for example an empty input or zero divisor) explicitly, or document that NaN is intended.', regressionTest: regressionTestFor({ ...testTarget, kind: 'nan', args: g.kase.args, findingRule: 'RUNTIME_NAN_RESULT' }) }); continue; }
         const always = g.always;
         const declared = job.contract === 'declared';
-        findings.push({ ...base, rule: 'RUNTIME_PROBE_CRASH', title: `${job.functionName} throws ${g.c.error.name} for ${always ? 'a generated input' : declared ? 'a type-valid input' : 'representative inputs'}`, category: 'runtime', severity: always ? 'high' : 'medium', verification: always || declared ? 'confirmed-runtime' : 'potential', confidence: always || declared ? 'high' : 'low', rootCause: `${g.c.error.name}: ${g.c.error.message}${always ? ' — this error does not depend on whether the input is valid.' : declared ? ' — the input matches the declared parameter types.' : ' — the parameter types were inferred from names or defaults, not declared, so confirm the intended contract.'}${g.count > 1 ? ` (${g.count} generated inputs raised the same error type.)` : ''}`, actual: `${g.c.error.name}: ${g.c.error.message}`, suggestion: always ? 'The code path references a name or import that does not exist at run time; fix it.' : 'Validate the input and raise a descriptive error, or handle the boundary case.', evidence: g.c.error.stack ? [g.c.error.stack] : [] });
+        findings.push({ ...base, rule: 'RUNTIME_PROBE_CRASH', title: `${job.functionName} throws ${g.c.error.name} for ${always ? 'a generated input' : declared ? 'a type-valid input' : 'representative inputs'}`, category: 'runtime', severity: always ? 'high' : 'medium', verification: always || declared ? 'confirmed-runtime' : 'potential', confidence: always || declared ? 'high' : 'low', rootCause: `${g.c.error.name}: ${g.c.error.message}${always ? ' — this error does not depend on whether the input is valid.' : declared ? ' — the input matches the declared parameter types.' : ' — the parameter types were inferred from names or defaults, not declared, so confirm the intended contract.'}${g.count > 1 ? ` (${g.count} generated inputs raised the same error type.)` : ''}`, actual: `${g.c.error.name}: ${g.c.error.message}`, suggestion: always ? 'The code path references a name or import that does not exist at run time; fix it.' : 'Validate the input and raise a descriptive error, or handle the boundary case.', evidence: g.c.error.stack ? [g.c.error.stack] : [], regressionTest: regressionTestFor({ ...testTarget, kind: 'crash', args: g.kase.args, error: `${g.c.error.name}: ${g.c.error.message}`, findingRule: 'RUNTIME_PROBE_CRASH' }) });
       }
     }
   }

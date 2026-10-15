@@ -9,6 +9,7 @@ export { analyzeJsFile, JS_RULES } from './js-rules.mjs';
 export { analyzePythonFile, tokenizePython } from './python.mjs';
 export { analyzeGenericFile } from './generic.mjs';
 export { analyzeConfigFile, jsonError, satisfies } from './config.mjs';
+export { regressionTestFor } from './regression.mjs';
 export { runTypeScriptProgram, loadLibClosure, DEFAULT_LIBS } from './ts-program.mjs';
 export { analyzeIntegration, checkPythonCall } from './graph.mjs';
 export { computeCoverage } from './coverage.mjs';

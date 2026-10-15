@@ -228,7 +228,7 @@ function baseLimitations(result) {
 export function finalizeWithRuntime(scan, runtimeResults, { cancelled = false, enabled = true, blockedExtra = [] } = {}) {
   const internal = scan.internal;
   const localPythonModules = new Set(Object.values(scan.graph?.moduleNames || {}).map(m => String(m).split('.')[0]));
-  const interpreted = interpretRuntime(runtimeResults || [], { localPythonModules });
+  const interpreted = interpretRuntime(runtimeResults || [], { localPythonModules, moduleNames: scan.graph?.moduleNames || {} });
   const registry = new FindingRegistry();
   for (const f of scan.findings) registry.add(f);
   // A module that fails during initialization while it is part of an import cycle confirms the cycle hazard.

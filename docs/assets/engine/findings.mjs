@@ -29,6 +29,15 @@ export function calibrateSeverity(finding) {
   return severity;
 }
 
+// Generated regression tests travel with their finding; oversized code is dropped rather than truncated
+// into something that would not run.
+function normalizeRegressionTest(t) {
+  if (!t || (!t.code && !t.note)) return null;
+  const code = t.code && t.code.length <= 8000 ? redact(t.code) : null;
+  const note = clampText(t.code && !code ? `${t.note || ''} The generated test exceeded 8,000 characters and was omitted.`.trim() : t.note || '', 400);
+  return { language: t.language === 'python' ? 'python' : 'javascript', path: String(t.path || ''), code, note };
+}
+
 export function makeFinding(input) {
   const verification = VERIFICATION[input.verification] ? input.verification : 'potential';
   const f = {
@@ -59,6 +68,7 @@ export function makeFinding(input) {
     analyzers: [...new Set([].concat(input.analyzer || input.analyzers || 'unknown'))],
     evidence: (input.evidence || []).map(e => clampText(redact(e), 400)).slice(0, 10),
     autofix: input.autofix || '',
+    regressionTest: normalizeRegressionTest(input.regressionTest),
     dedupeKey: input.dedupeKey || null,
     priority: input.priority || 0,
     tags: input.tags || [],
@@ -89,6 +99,7 @@ export class FindingRegistry {
     base.affected = [...new Set([...base.affected, ...other.affected])];
     base.relatedKeys = [...new Set([...(base.relatedKeys || []), ...(other.relatedKeys || [])])];
     base.reproduction = base.reproduction.length ? base.reproduction : other.reproduction;
+    if (!base.regressionTest?.code && other.regressionTest?.code) base.regressionTest = other.regressionTest;
     if (rank(SEVERITIES, other.severity) < rank(SEVERITIES, base.severity) && base.verification !== 'quality') base.severity = other.severity;
     if (!base.column && other.column) base.column = other.column;
     this.byKey.set(key, base);

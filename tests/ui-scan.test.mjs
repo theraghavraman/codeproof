@@ -54,10 +54,11 @@ test('a full scan of the editor workspace renders every results view', { skip, t
 
 test('results views escape untrusted project text', () => {
   const evil = '<img src=x onerror=alert(1)>';
-  const f = { id: 'CP-1', title: evil, severity: 'high', verification: 'potential', verificationLabel: evil, category: 'logic', confidence: 'low', file: `src/${evil}.js`, line: 1, rule: evil, analyzers: [evil], affected: [evil], evidence: [evil], reproduction: [evil], related: [], rootCause: evil, suggestion: evil };
+  const f = { id: 'CP-1', title: evil, severity: 'high', verification: 'potential', verificationLabel: evil, category: 'logic', confidence: 'low', file: `src/${evil}.js`, line: 1, rule: evil, analyzers: [evil], affected: [evil], evidence: [evil], reproduction: [evil], related: [], rootCause: evil, suggestion: evil, regressionTest: { language: 'javascript', path: `tests/${evil}.mjs`, code: evil, note: evil } };
   const html = findingRow(f, false) + findingDetail(f, { files: [{ path: f.file, content: `x\n${evil}\n` }], scan: { result: { findings: [f] } }, dirtyAfterScan: new Set() });
   assert.doesNotMatch(html, /<img/);
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(html, /Copy regression test/);
   const svg = graphSvg({ edges: [{ from: `a/${evil}.js`, to: 'b.js', status: 'resolved' }], cycles: [] });
   assert.doesNotMatch(svg, /<img/);
   assert.doesNotMatch(treeHtml(buildTree([{ path: `${evil}/x.js`, status: 'ingested' }]), () => 'analyzed', new Map()), /<img/);

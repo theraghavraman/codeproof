@@ -277,6 +277,7 @@ table.cap td{min-width:130px}
 .code-line .ln{width:46px;flex:none;text-align:right;padding-right:10px;color:#94a3b8;user-select:none}
 .code-line.hit{background:#fff1c7}
 .code-line.hit .ln{color:#8f5200;font-weight:800}
+.test-detail.regression{white-space:pre;overflow:auto;text-overflow:clip;max-height:280px;margin-top:4px}
 .linklike{border:0;background:none;color:#3b5bdb;padding:0;text-align:left;font-size:12px;text-decoration:underline}
 .blank.tall{padding:70px 22px;border:1px dashed #cbd5e1;border-radius:14px;background:#fff}
 .graph-scroll{overflow:auto;max-height:520px;border:1px solid #eef2f7;border-radius:8px;background:#fcfdff}

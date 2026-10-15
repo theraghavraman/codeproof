@@ -56,6 +56,7 @@ export function reportMarkdown(scan) {
       if (f.trigger) lines.push(`  - Trigger: ${f.trigger}`);
       if (f.actual) lines.push(`  - Actual: ${f.actual}${f.expected ? ` · Expected: ${f.expected}` : ''}`);
       if (f.suggestion) lines.push(`  - Suggested correction: ${f.suggestion}`);
+      if (f.regressionTest?.code) lines.push(`  - Regression test: generated for \`${f.regressionTest.path}\` (code in the JSON report)`);
       lines.push(`  - Analyzer: ${f.analyzers.join(', ')} · confidence ${f.confidence}`);
     }
     if (list.length > 400) lines.push(`- … ${list.length - 400} more in the JSON report.`);
