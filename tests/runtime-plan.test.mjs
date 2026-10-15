@@ -90,3 +90,32 @@ test('harness: Jest/Vitest-style suites, hooks, asymmetric matchers, mocks and n
   assert.match(result.tests.find(t => t.name === 'math > fails clearly').error.message, /Expected: 5 to be 99/);
   assert.ok(events.some(e => e.type === 'test-start'), 'progress is streamed so a hang can be attributed');
 });
+
+test('unhandled promise rejections become confirmed runtime findings; environment gaps stay blocked', () => {
+  const res = interpretRuntime([
+    { engine: 'js', type: 'tests', path: 'test/a.test.js', tests: [{ name: 'saves', status: 'passed' }], unhandledRejections: [{ activity: 'running test "saves"', error: { name: 'Error', message: 'write failed', file: 'src/store.js', line: 12, stack: 'Error: write failed\n    at src/store.js:12:9' } }] },
+    { engine: 'js', type: 'load', modules: [{ path: 'src/net.js', ok: true }], unhandledRejections: [{ activity: 'loading src/net.js', error: { name: 'ReferenceError', message: 'fetch is not defined' } }] },
+  ]);
+  const f = res.findings.find(x => x.rule === 'RUNTIME_UNHANDLED_REJECTION');
+  assert.ok(f, 'finding created');
+  assert.equal(f.verification, 'confirmed-runtime');
+  assert.equal(f.file, 'src/store.js'); assert.equal(f.line, 12);
+  assert.match(f.rootCause, /surfaced while running test "saves"/);
+  assert.equal(res.findings.filter(x => x.rule === 'RUNTIME_UNHANDLED_REJECTION').length, 1, 'a blocked capability is not reported as a defect');
+  assert.ok(res.blocked.some(b => /sandbox does not provide/.test(b.reason)));
+});
+
+test('harness: unhandled rejections are recorded with the activity that was running', async () => {
+  let handler = null;
+  const code = `const { test } = require('vitest');\ntest('fires and forgets', () => { globalThis.__reject(new TypeError('lost write')); });\ntest('clean', () => {});`;
+  const result = await new Promise(resolve => {
+    const self = { postMessage: m => { if (m.type === 'job-done') resolve(m.result); }, performance: { now: () => Date.now() }, setTimeout, clearTimeout, addEventListener: (type, fn) => { if (type === 'unhandledrejection') handler = fn; } };
+    const context = vm.createContext({ self, __reject: reason => handler({ reason, preventDefault() {} }) });
+    vm.runInContext(jsWorkerSource, context);
+    self.onmessage({ data: { type: 'job', job: { id: 'u', type: 'tests', entry: 'u.test.js', framework: 'vitest', modules: { 'u.test.js': { kind: 'js', code } }, perTestTimeoutMs: 1000 } } });
+  });
+  assert.equal(result.unhandledRejections.length, 1);
+  assert.equal(result.unhandledRejections[0].activity, 'running test "fires and forgets"');
+  assert.equal(result.unhandledRejections[0].error.name, 'TypeError');
+  assert.equal(result.tests.every(t => t.status === 'passed'), true, 'the rejection does not masquerade as a test failure');
+});

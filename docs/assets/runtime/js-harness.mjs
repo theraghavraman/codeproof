@@ -19,6 +19,9 @@ export function codeproofJsWorker() {
   }
 
   let currentLogs = [];
+  // Unhandled rejections are recorded per job with the activity that was running when they surfaced.
+  let unhandled = [], activity = null;
+  const settle = () => new Promise(resolve => (timer ? timer(resolve, 0) : resolve()));
   const captured = (level) => (...args) => {
     if (currentLogs.length >= MAX_LOGS) return;
     currentLogs.push((level === 'log' ? '' : `[${level}] `) + args.map(a => { try { return typeof a === 'string' ? a : JSON.stringify(toWire(a)); } catch (_) { return String(a); } }).join(' ').slice(0, 500));
@@ -359,6 +362,7 @@ export function codeproofJsWorker() {
       if (t.mode === 'skip' || t.mode === 'todo' || (hasOnly && t.mode !== 'only' && !chain.some(s => s.mode === 'only'))) { results.push({ name: fullName, status: t.mode === 'todo' ? 'todo' : 'skipped', durationMs: 0 }); emit({ type: 'test-result', test: results[results.length - 1] }); return; }
       emit({ type: 'test-start', name: fullName });
       currentLogs = [];
+      activity = `running test "${fullName}"`;
       const started = clock();
       const ctx = style === 'node:test' ? nodeTestContext(fullName, results, chain) : {};
       let error = null;
@@ -471,16 +475,18 @@ export function codeproofJsWorker() {
     if (style !== 'node:test') installGlobals(testApi, vi, jestObj);
     const loader = createLoader(job.modules, builtins, null);
     let registrationError = null;
-    currentLogs = [];
+    currentLogs = []; unhandled = []; activity = `loading ${job.entry}`;
     try { loader.load(job.entry); } catch (e) { registrationError = errorInfo(e); }
     const tests = registrationError ? [] : await testApi.run(job.perTestTimeoutMs || 2000).catch(e => { registrationError = errorInfo(e); return []; });
-    return { tests, registrationError, logs: currentLogs.slice(0, 20) };
+    await settle();
+    return { tests, registrationError, logs: currentLogs.slice(0, 20), unhandledRejections: unhandled.slice(0, 20) };
   }
   async function runLoad(job) {
     const out = [];
+    unhandled = [];
     for (const entry of job.entries) {
       emit({ type: 'progress', label: entry });
-      currentLogs = [];
+      currentLogs = []; activity = `loading ${entry}`;
       const testApi = createTestApi('jest');
       const { builtins } = builtinsFor(testApi);
       const loader = createLoader(job.modules, builtins, null);
@@ -488,14 +494,15 @@ export function codeproofJsWorker() {
       try { loader.load(entry); out.push({ path: entry, ok: true, durationMs: Math.round(clock() - started) }); }
       catch (e) { out.push({ path: entry, ok: false, error: errorInfo(e), durationMs: Math.round(clock() - started) }); }
     }
-    return { modules: out };
+    await settle();
+    return { modules: out, unhandledRejections: unhandled.slice(0, 20) };
   }
   async function runCall(job) {
     const testApi = createTestApi('jest');
     const { builtins } = builtinsFor(testApi);
     const loader = createLoader(job.modules, builtins, job.exposeLocal ? { [job.entry]: [job.functionName] } : null);
     let exportsObj;
-    currentLogs = [];
+    currentLogs = []; unhandled = []; activity = `loading ${job.entry}`;
     try { exportsObj = loader.load(job.entry); } catch (e) { return { loadError: errorInfo(e), cases: [] }; }
     const named = job.exportName && job.exportName !== 'default' ? exportsObj[job.exportName] : job.exportName === 'default' ? (exportsObj && exportsObj.default) || exportsObj : undefined;
     const fn = typeof named === 'function' ? named : typeof exportsObj?.[job.functionName] === 'function' ? exportsObj[job.functionName] : typeof exportsObj === 'function' && job.exportName === 'default' ? exportsObj : (loader.exposed[job.entry] || {})[job.functionName];
@@ -503,7 +510,7 @@ export function codeproofJsWorker() {
     const cases = [];
     for (const c of job.cases) {
       emit({ type: 'case-start', caseId: c.id });
-      currentLogs = [];
+      currentLogs = []; activity = `calling ${job.functionName} with generated case ${c.id}`;
       const started = clock();
       try {
         let value = fn(...c.args);
@@ -514,7 +521,8 @@ export function codeproofJsWorker() {
       } catch (e) { cases.push({ id: c.id, ok: false, error: errorInfo(e), durationMs: Math.round(clock() - started), logs: currentLogs.slice(0, 10) }); }
       emit({ type: 'case-result', caseRecord: cases[cases.length - 1] });
     }
-    return { cases };
+    await settle();
+    return { cases, unhandledRejections: unhandled.slice(0, 20) };
   }
   // Single-function run used by the Execution Lab and Automated Tests views (protocol v1).
   async function runLegacy(data) {
@@ -552,7 +560,11 @@ export function codeproofJsWorker() {
       emit({ type: 'job-done', jobId: job.id, result, durationMs: Math.round(clock() - started) });
     } catch (e) { emit({ type: 'job-error', jobId: job.id, error: errorInfo(e) }); }
   }
-  scope.addEventListener && scope.addEventListener('unhandledrejection', ev => { try { ev.preventDefault(); } catch (_) { /* ignore */ } captured('error')('Unhandled promise rejection:', ev.reason && ev.reason.message ? ev.reason.message : ev.reason); });
+  scope.addEventListener && scope.addEventListener('unhandledrejection', ev => {
+    try { ev.preventDefault(); } catch (_) { /* ignore */ }
+    captured('error')('Unhandled promise rejection:', ev.reason && ev.reason.message ? ev.reason.message : ev.reason);
+    if (unhandled.length < 20) unhandled.push({ activity, error: errorInfo(ev.reason) });
+  });
   let connected = false;
   scope.onmessage = async ({ data, ports }) => {
     if (!connected && data && data.type === 'connect' && ports && ports[0]) {
