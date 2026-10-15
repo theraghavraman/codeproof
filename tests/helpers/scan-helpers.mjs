@@ -43,7 +43,7 @@ export async function runJsJobsInVm(scan) {
       self.onmessage({ data: { type: 'job', job: { ...job, modules } } });
     });
     const r = message.result || {};
-    const base = { engine: 'js', type: job.type, path: job.entry || null, status: message.type === 'job-done' ? 'completed' : 'error', deadlineMs: job.deadlineMs };
+    const base = { engine: 'js', type: job.type, path: job.entry || null, status: message.type === 'job-done' ? 'completed' : 'error', deadlineMs: job.deadlineMs, unhandledRejections: r.unhandledRejections || [] };
     if (job.type === 'tests') results.push({ ...base, tests: r.tests, registrationError: r.registrationError });
     else if (job.type === 'load') results.push({ ...base, modules: r.modules });
     else { const { modules: _m, ...meta } = job; results.push({ ...base, job: meta, cases: r.cases || [], loadError: r.loadError || null }); }

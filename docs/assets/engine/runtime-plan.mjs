@@ -132,6 +132,15 @@ export function interpretRuntime(results, { localPythonModules = new Set(), modu
       continue;
     }
     const envReason = e => (r.engine === 'python' ? pythonEnvironmentReason(e, localPythonModules) : jsEnvironmentReason(e));
+    // Promise rejections nothing handled. In Node.js these terminate the process by default; in browsers the
+    // error is silently lost. They are reported whether or not the rejected value was thrown deliberately.
+    for (const u of (r.unhandledRejections || []).slice(0, 10)) {
+      const err = u.error || { name: 'Error', message: 'unknown' };
+      const reason = envReason(err);
+      const where = err.file || r.path || r.job?.entry || null;
+      if (reason) { blocked.push({ engine: r.engine, type: r.type, path: where, reason }); continue; }
+      findings.push({ rule: 'RUNTIME_UNHANDLED_REJECTION', title: `Unhandled promise rejection: ${err.name}`, category: 'runtime', severity: 'medium', verification: 'confirmed-runtime', confidence: err.file ? 'high' : 'medium', file: where, line: err.line || 1, column: 1, rootCause: `${err.name}: ${err.message}. A promise was rejected and no handler was attached${u.activity ? ` (it surfaced while ${u.activity}; the promise may have been created earlier)` : ''}. Node.js terminates the process on an unhandled rejection by default; browsers silently drop the error.`, trigger: u.activity ? `Reproduce by ${u.activity} in the ${r.engine === 'python' ? 'Pyodide' : 'JavaScript'} sandbox.` : '', reproduction: [`Run the runtime checks for ${r.path || r.job?.entry || 'the project'} with CodeProof.`, u.activity ? `The rejection surfaced while ${u.activity}.` : 'The rejection surfaced during the job.'], actual: `${err.name}: ${err.message}`, suggestion: 'Await the promise or attach a .catch() handler where it is created, and decide how the failure should be reported.', analyzer: 'sandbox-runtime-monitor', evidence: err.stack ? [err.stack] : [] });
+    }
     if (r.type === 'tests') {
       if (r.registrationError) {
         const reason = envReason(r.registrationError);

@@ -236,8 +236,8 @@ export class ProjectRuntime {
 }
 
 function toResult(engine, job, outcome) {
-  const base = { engine, type: job.type, path: job.entry || job.path || null, status: outcome.status, durationMs: outcome.durationMs, deadlineMs: job.deadlineMs, error: outcome.error };
   const r = outcome.result || {};
+  const base = { engine, type: job.type, path: job.entry || job.path || null, status: outcome.status, durationMs: outcome.durationMs, deadlineMs: job.deadlineMs, error: outcome.error, unhandledRejections: r.unhandledRejections || [] };
   if (job.type === 'tests') return { ...base, path: job.entry || job.path, tests: r.tests || outcome.partial.tests, registrationError: r.registrationError || (outcome.status === 'error' ? { name: 'SandboxError', message: outcome.error } : null), lastStarted: outcome.partial.lastStarted };
   if (job.type === 'load') return { ...base, modules: r.modules || [], lastStarted: outcome.partial.lastStarted };
   if (job.type === 'compile') return { ...base, files: r.files || [] };

@@ -107,6 +107,21 @@ test('the harness additionally removes network APIs from uploaded code', { skip 
   assert.equal(out, 'undefined,undefined,undefined,undefined,undefined');
 });
 
+test('unhandled promise rejections in the sandbox are captured by the browser and attributed', { skip }, async () => {
+  const out = await page.evaluate(`(async () => {
+    const m = await import('/assets/sandbox.mjs'); const h = await import('/assets/runtime/js-harness.mjs');
+    const s = new m.SandboxSession('javascript'); await s.start(h.jsWorkerSource);
+    const code = "const { test } = require('vitest'); test('forgets a promise', () => { Promise.reject(new RangeError('lost update')); }); test('later', async () => { await new Promise(r => setTimeout(r, 20)); });";
+    const r = await m.runSandboxJob(s, { id: 'ur', type: 'tests', entry: 'u.test.js', framework: 'vitest', modules: { 'u.test.js': { kind: 'js', code } }, perTestTimeoutMs: 2000 }, 8000);
+    s.dispose();
+    return r.result.unhandledRejections;
+  })()`);
+  assert.equal(out.length, 1, JSON.stringify(out));
+  assert.equal(out[0].error.name, 'RangeError');
+  assert.match(out[0].error.message, /lost update/);
+  assert.match(out[0].activity, /running test "(?:forgets a promise|later)"/);
+});
+
 test('forged worker messages cannot replace real results', { skip }, async () => {
   const out = await page.evaluate(`(async () => {
     const m = await import('/assets/sandbox.mjs'); const h = await import('/assets/runtime/js-harness.mjs');
