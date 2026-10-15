@@ -42,3 +42,9 @@ test('portable CI integration reports cross-file contract failures with compiler
  assert.ok(json.coverage.some(r=>r.id==='typecheck'&&r.numerator===2));
  assert.match(json.execution,/not performed/);
 }));
+test('the downloadable CI kit lists every engine module the CLI imports',async()=>{
+ const app=await fs.readFile(join(project,'docs','assets','app.mjs'),'utf8');
+ const listed=JSON.parse(app.match(/const ENGINE_MODULES=(\[[^\]]+\])/)[1].replace(/'/g,'"'));
+ const actual=(await fs.readdir(join(project,'docs','assets','engine'))).filter(n=>n.endsWith('.mjs')).map(n=>n.slice(0,-4));
+ assert.deepEqual([...listed].sort(),actual.sort(),'app.mjs ENGINE_MODULES must match docs/assets/engine');
+});
