@@ -79,9 +79,14 @@ export async function openPage(browser, url, { width = 1366, height = 900, mobil
   const page = {
     sessionId, targetId, send, events,
     async evaluate(expression, { timeout = 120000 } = {}) {
-      const r = await Promise.race([send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }), new Promise((_, rej) => setTimeout(() => rej(new Error(`evaluate timed out after ${timeout} ms`)), timeout))]);
-      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-      return r.result.value;
+      // The deadline timer is cleared afterwards; a pending timer would keep Node alive after the tests end.
+      let timer;
+      const deadline = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`evaluate timed out after ${timeout} ms`)), timeout); });
+      try {
+        const r = await Promise.race([send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }), deadline]);
+        if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+        return r.result.value;
+      } finally { clearTimeout(timer); }
     },
     async goto(target) { await send('Page.navigate', { url: target }); await page.waitFor('document.readyState === "complete"', 20000); },
     async waitFor(expression, timeout = 30000, interval = 200) {
