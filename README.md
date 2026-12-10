@@ -8,10 +8,10 @@ Live: https://theraghavraman.github.io/codeproof/
 
 ## What it does
 
-- **JS/TS:** parses the code, runs security and quality rules, and type-checks it with a bundled TypeScript compiler.
-- **Python:** a quick static pass. For a full grammar check, or to actually run the code, it loads Pyodide on demand.
-- **Tests:** you write expected values and edge cases, and it runs self-contained JS/TS functions against them in a sandboxed frame.
-- **Reports:** exports JSON or Markdown. It can also give you a small kit that runs the static checks on pull requests.
+- JS/TS: parses the code, runs security and quality rules, and type-checks it with a bundled TypeScript compiler.
+- Python: a quick static pass. For a full grammar check, or to actually run the code, it loads Pyodide on demand.
+- Tests: you write expected values and edge cases, and it runs self-contained JS/TS functions against them in a sandboxed frame.
+- Reports: exports JSON or Markdown. It can also give you a small kit that runs the static checks on pull requests.
 - Other languages get a file inventory and basic static checks only.
 
 It doesn't scan for CVEs. If you ask whether code was AI-written, it answers "inconclusive" rather than making up a percentage.
