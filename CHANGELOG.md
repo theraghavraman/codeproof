@@ -2,6 +2,9 @@
 
 ## Unreleased — reliability, accessibility and polish pass
 
+### CI report
+- `codeproof-report.json` now sets `blocking: true` on the findings that failed the gate. Before, every finding said `blocking: false` even when `summary.blocking` was above zero and the CLI exited 1.
+
 ### Second polish pass
 - Dark mode: the top bar now uses the theme's `--topbar` colour instead of staying white (Safari gets the prefixed blur too).
 - Test runs no longer reuse stale compiled code after a same-length edit in the middle of a file (the cache key now hashes the full source).

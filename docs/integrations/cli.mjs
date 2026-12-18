@@ -101,7 +101,8 @@ const payload = {
   coverage: scan.coverage.ratios,
   analyzers: scan.analyzerRuns.map(a => ({ id: a.id, status: a.status, files: a.files, detail: a.detail })),
   diagnostics: scan.diagnostics,
-  findings: scan.findings.map(({ dedupeKey, tags, priority, ...f }) => ({ ...f, blocking: blocking.includes(f) })),
+  // Check membership on the original finding object; the destructured copy is never in `blocking`.
+  findings: scan.findings.map(finding => { const { dedupeKey, tags, priority, ...f } = finding; return { ...f, blocking: blocking.includes(finding) }; }),
   execution: 'not performed (static PR audit only; repository code is never executed in CI by CodeProof)',
   authorship: 'not evaluated (secondary feature available in the web app)',
   limitations: scan.limitations,
