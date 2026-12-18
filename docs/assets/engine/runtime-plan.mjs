@@ -81,9 +81,11 @@ export function planRuntime(scan, { enableJs = true, enablePython = false, limit
       jobs.push({ id: `py-tests:${f.path}`, engine: 'python', type: 'tests', path: f.path, module: moduleNames[f.path], deadlineMs: limits.pythonJobDeadlineMs });
       plan.pyTestFiles++;
     }
-    const pyLoad = pyFiles.filter(f => !isTestPath(f.path) && basename(f.path) !== 'conftest.py' && basename(f.path) !== 'setup.py' && !/(?:^|\/)(?:manage|wsgi|asgi)\.py$/.test(f.path)).slice(0, limits.maxLoadModules);
+    const pyLoadable = pyFiles.filter(f => !isTestPath(f.path) && basename(f.path) !== 'conftest.py' && basename(f.path) !== 'setup.py' && !/(?:^|\/)(?:manage|wsgi|asgi)\.py$/.test(f.path));
+    const pyLoad = pyLoadable.slice(0, limits.maxLoadModules);
     if (pyLoad.length) jobs.push({ id: 'py-load', engine: 'python', type: 'load', modules: pyLoad.map(f => ({ path: f.path, module: moduleNames[f.path] })), deadlineMs: limits.pythonJobDeadlineMs });
-    plan.modulesEligible += pyLoad.length; plan.modulesPlanned += pyLoad.length;
+    for (const f of pyLoadable.slice(limits.maxLoadModules)) blocked.push({ engine: 'python', type: 'load', path: f.path, reason: `Module-load limit of ${limits.maxLoadModules} reached.` });
+    plan.modulesEligible += pyLoadable.length; plan.modulesPlanned += pyLoad.length;
   } else if (pyFiles.length) blocked.push({ engine: 'python', type: 'all', path: null, reason: 'Python runtime checks were not enabled for this scan.' });
   // Generated probes for top-level functions.
   const candidates = [];
@@ -120,12 +122,21 @@ const ENGINE_ERRORS_PY = new Set(['TypeError', 'AttributeError', 'IndexError', '
 const ALWAYS_DEFECT = new Set(['ReferenceError', 'NameError', 'UnboundLocalError', 'ImportError']);
 const fmtArgs = args => args.map(a => (a === undefined ? 'undefined' : JSON.stringify(a)?.slice(0, 80) ?? String(a))).join(', ');
 
+// Sandbox-level messages only (never user code's): ProjectRuntime.cancel() disposes sessions mid-job.
+const CANCELLED_MESSAGE = /^(?:Sandbox disposed|(?:Scan |Job )?cancell?ed\b|The operation was aborted)/i;
+export const isCancelledJob = r => r.status === 'cancelled' || (r.status === 'error' && [r.error, r.registrationError?.name === 'SandboxError' ? r.registrationError.message : null].some(m => typeof m === 'string' && CANCELLED_MESSAGE.test(m)));
+
 // Converts raw runtime outcomes into registry findings and runtime summaries.
 export function interpretRuntime(results, { localPythonModules = new Set(), moduleNames = {} } = {}) {
   const findings = [], tests = [], probes = [], loads = [], blocked = [], observations = [], compile = { total: 0, compiled: 0, failed: 0 };
   let timeouts = 0;
   for (const r of results) {
     if (r.status === 'timeout') timeouts++;
+    // A job stopped because the user cancelled the scan (its sandbox was disposed) did not fail: it did not finish.
+    // Partial test, load and probe results it streamed are kept; the missing remainder is reported as blocked.
+    const cancelled = isCancelledJob(r);
+    if (cancelled) blocked.push({ engine: r.engine, type: r.type, path: r.path || r.job?.entry || null, name: r.job?.functionName, reason: 'Cancelled before this job finished; the remaining checks did not run.', cancelled: true });
+    if (cancelled && !(r.tests?.length || r.modules?.length || r.files?.length || r.cases?.some(c => c.ok !== undefined))) continue;
     // A sandbox that could not start or crashed is a visible capability failure, never an empty result.
     if (r.status === 'error' && !(r.tests?.length || r.modules?.length || r.files?.length || r.cases?.some(c => c.ok !== undefined))) {
       blocked.push({ engine: r.engine, type: r.type, path: r.path || r.job?.entry || null, name: r.job?.functionName, reason: `Sandbox error: ${r.error || 'the execution environment failed'}. This check did not run.`, sandboxFailure: true });
@@ -142,7 +153,7 @@ export function interpretRuntime(results, { localPythonModules = new Set(), modu
       findings.push({ rule: 'RUNTIME_UNHANDLED_REJECTION', title: `Unhandled promise rejection: ${err.name}`, category: 'runtime', severity: 'medium', verification: 'confirmed-runtime', confidence: err.file ? 'high' : 'medium', file: where, line: err.line || 1, column: 1, rootCause: `${err.name}: ${err.message}. A promise was rejected and no handler was attached${u.activity ? ` (it surfaced while ${u.activity}; the promise may have been created earlier)` : ''}. Node.js terminates the process on an unhandled rejection by default; browsers silently drop the error.`, trigger: u.activity ? `Reproduce by ${u.activity} in the ${r.engine === 'python' ? 'Pyodide' : 'JavaScript'} sandbox.` : '', reproduction: [`Run the runtime checks for ${r.path || r.job?.entry || 'the project'} with CodeProof.`, u.activity ? `The rejection surfaced while ${u.activity}.` : 'The rejection surfaced during the job.'], actual: `${err.name}: ${err.message}`, suggestion: 'Await the promise or attach a .catch() handler where it is created, and decide how the failure should be reported.', analyzer: 'sandbox-runtime-monitor', evidence: err.stack ? [err.stack] : [] });
     }
     if (r.type === 'tests') {
-      if (r.registrationError) {
+      if (r.registrationError && !cancelled) {
         const reason = envReason(r.registrationError);
         if (reason) { blocked.push({ engine: r.engine, type: 'tests', path: r.path, reason }); continue; }
         findings.push({ rule: 'RUNTIME_TEST_FILE_ERROR', title: `Test file fails before any test runs`, category: 'test', severity: 'high', verification: 'confirmed-runtime', file: r.path, line: r.registrationError.line || 1, column: 1, rootCause: `${r.registrationError.name}: ${r.registrationError.message}`, trigger: `Load ${r.path} in the ${r.engine === 'python' ? 'Pyodide' : 'JavaScript'} sandbox.`, reproduction: [`Run the ${r.engine === 'python' ? 'Python' : 'JavaScript'} runtime checks for ${r.path}.`], actual: r.registrationError.message, suggestion: 'Fix the error raised while importing the test file or the modules it imports.', analyzer: 'sandbox-test-runner', evidence: r.registrationError.stack ? [r.registrationError.stack] : [] });

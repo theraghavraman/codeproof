@@ -7,11 +7,11 @@ import { analyzeGenericFile } from './generic.mjs';
 import { analyzeConfigFile } from './config.mjs';
 import { runTypeScriptProgram, libFileNamesFor, DEFAULT_LIBS } from './ts-program.mjs';
 import { analyzeIntegration, buildProjectIndex, resolveJsSpecifier } from './graph.mjs';
-import { FindingRegistry, makeFinding } from './findings.mjs';
+import { FindingRegistry, makeFinding, copyFinding } from './findings.mjs';
 import { computeCoverage } from './coverage.mjs';
 import { capabilityMatrix } from './capabilities.mjs';
 import { estimateProjectAuthorship } from './authorship.mjs';
-import { planRuntime, interpretRuntime } from './runtime-plan.mjs';
+import { planRuntime, interpretRuntime, isCancelledJob } from './runtime-plan.mjs';
 import { SOURCE_LANGUAGES, languageLabel } from './detect.mjs';
 import { basename } from './paths.mjs';
 import { sha256Hex, throwIfAborted, nowMs } from './util.mjs';
@@ -168,7 +168,8 @@ export async function scanProject(input, options = {}) {
   };
   result.coverage = computeCoverage({ manifest, fileStatus, analyzerRuns, integrationChecks: integration.checks, runtime: null, limits: result.limits, findings, typecheck, cancelled: false });
   result.limitations = baseLimitations(result);
-  Object.defineProperty(result, 'internal', { value: { perFile, fileStatus, runtimePlan, files }, enumerable: false });
+  // staticFindings keeps the pre-runtime findings so finalizeWithRuntime can be re-run without stale runtime results.
+  Object.defineProperty(result, 'internal', { value: { perFile, fileStatus, runtimePlan, files, staticFindings: findings.map(copyFinding) }, enumerable: false });
   progress('done', 'Static analysis complete', 1, 1);
   return result;
 }
@@ -224,17 +225,22 @@ function baseLimitations(result) {
   return out;
 }
 
-// Merges runtime outcomes from the sandbox and recomputes findings and coverage.
+const RUNTIME_ANALYZERS = new Set(['sandbox-test-runner', 'sandbox-module-loader', 'generated-input-probe', 'sandbox-runtime-monitor', 'cpython-compile']);
+
+// Merges runtime outcomes from the sandbox and recomputes findings and coverage. Pure: the input scan is not
+// mutated, and re-running it (for example after a re-run of the tests) starts again from the static results.
 export function finalizeWithRuntime(scan, runtimeResults, { cancelled = false, enabled = true, blockedExtra = [] } = {}) {
   const internal = scan.internal;
   const localPythonModules = new Set(Object.values(scan.graph?.moduleNames || {}).map(m => String(m).split('.')[0]));
   const interpreted = interpretRuntime(runtimeResults || [], { localPythonModules, moduleNames: scan.graph?.moduleNames || {} });
   const registry = new FindingRegistry();
-  for (const f of scan.findings) registry.add(f);
+  const staticFindings = internal?.staticFindings || scan.findings.filter(f => !(f.analyzers || []).every(a => RUNTIME_ANALYZERS.has(a)));
+  for (const f of staticFindings) registry.add(f);
   // A module that fails during initialization while it is part of an import cycle confirms the cycle hazard.
   for (const f of interpreted.findings.filter(x => x.rule === 'RUNTIME_MODULE_LOAD' && /before initialization|Cannot read properties of undefined|is not a function|is not a constructor/.test(x.rootCause))) {
-    const cycle = (scan.graph?.cycles || []).find(c => c.includes(f.file));
-    if (cycle) f.relatedKeys = [`cycle:${cycle.join('|')}`];
+    const key = staticFindings.find(c => c.rule === 'IMPORT_CYCLE' && (c.affected || []).includes(f.file))?.tags?.find(t => t.startsWith('key:cycle:'))?.slice(4);
+    const cycle = key ? null : (scan.graph?.cycles || []).find(c => c.includes(f.file));
+    if (key || cycle) f.relatedKeys = [key || `cycle:${cycle.join('|')}`];
   }
   for (const f of interpreted.findings) registry.add(makeFinding(f));
   const findings = registry.finalize();
@@ -245,7 +251,8 @@ export function finalizeWithRuntime(scan, runtimeResults, { cancelled = false, e
   const plan = internal?.runtimePlan?.plan || scan.runtime.plan;
   const jobs = internal?.runtimePlan?.jobs || [];
   const tests = interpreted.tests;
-  const blocked = [...(scan.runtime.blocked || []), ...interpreted.blocked, ...blockedExtra];
+  const planBlocked = internal?.runtimePlan?.blocked || (scan.runtime.results ? [] : scan.runtime.blocked || []);
+  const blocked = [...planBlocked, ...interpreted.blocked, ...blockedExtra];
   const runtime = {
     enabled,
     testsDiscovered: tests.length,
@@ -266,7 +273,8 @@ export function finalizeWithRuntime(scan, runtimeResults, { cancelled = false, e
     blocked: dedupeBlocked(blocked).map(b => ({ capability: `${b.engine === 'python' ? 'Python' : 'JavaScript'} ${b.type}${b.path ? ` · ${b.path}` : ''}${b.name ? ` · ${b.name}` : ''}`, files: b.path ? 1 : 0, reason: b.reason })),
     cancelled,
   };
-  const fileStatus = internal?.fileStatus || new Map();
+  // Per-file status is copied: CPython compile results refine it for this finalization only.
+  const fileStatus = new Map([...(internal?.fileStatus || new Map())].map(([k, st]) => [k, { ...st, blocked: [...(st.blocked || [])], failedAnalyzers: [...(st.failedAnalyzers || [])], notes: Array.isArray(st.notes) ? [...st.notes] : st.notes }]));
   if (interpreted.compile.total) {
     for (const r of (runtimeResults || []).filter(x => x.type === 'compile')) for (const c of r.files || []) {
       const st = fileStatus.get(c.path);
@@ -299,7 +307,8 @@ function runtimeRuns(results) {
     g.files++;
     g.durationMs += r.durationMs || 0;
     if (r.status === 'timeout') { g.status = g.status === 'completed' ? 'partial' : g.status; g.failures.push({ file: r.path || r.lastStarted || null, error: 'Time limit exceeded' }); }
-    if (r.status === 'error') { g.status = 'partial'; g.failures.push({ file: r.path || null, error: r.error || 'Sandbox error' }); }
+    if (isCancelledJob(r)) { g.status = 'partial'; g.failures.push({ file: r.path || null, error: 'Cancelled before completion' }); }
+    else if (r.status === 'error') { g.status = 'partial'; g.failures.push({ file: r.path || null, error: r.error || 'Sandbox error' }); }
     groups.set(id, g);
   }
   return [...groups.values()];

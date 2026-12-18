@@ -85,11 +85,14 @@ export function readZipDirectory(input, limits = {}) {
     if (e.dataOffset + e.compressedSize > b.length) { e.corrupt = 'Entry data extends past the end of the archive.'; continue; }
     ranges.push([e.dataOffset, e.dataOffset + e.compressedSize, e]);
   }
-  ranges.sort((a, c) => a[0] - c[0]);
-  for (let i = 1; i < ranges.length; i++) {
-    if (ranges[i][0] < ranges[i - 1][1] && ranges[i][1] > ranges[i][0]) {
-      throw new ZipError(`Entries "${ranges[i - 1][2].rawName}" and "${ranges[i][2].rawName}" overlap; overlapping data is a zip-bomb technique and the archive is rejected.`, 'overlapping-entries');
-    }
+  // Compare each range with the furthest end seen so far (not just its neighbour), so a zero-length entry placed
+  // between two overlapping ranges cannot hide the overlap.
+  ranges.sort((a, c) => a[0] - c[0] || a[1] - c[1]);
+  let furthest = null;
+  for (const r of ranges) {
+    if (r[1] === r[0]) continue;
+    if (furthest && r[0] < furthest[1]) throw new ZipError(`Entries "${furthest[2].rawName}" and "${r[2].rawName}" overlap; overlapping data is a zip-bomb technique and the archive is rejected.`, 'overlapping-entries');
+    if (!furthest || r[1] > furthest[1]) furthest = r;
   }
   if (declaredTotal > L.maxTotalUncompressed * 50) issues.push(`Archive declares ${declaredTotal} uncompressed bytes in total; only entries that pass per-file limits are inflated.`);
   return { entries, zip64, declaredTotal, issues };

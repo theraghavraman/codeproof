@@ -6,7 +6,7 @@ import { satisfies, packageModel, parseJsonFile, stripJsonComments } from './con
 import { LineIndex, fnv1a } from './util.mjs';
 
 const JS_EXTS = ['.ts', '.tsx', '.d.ts', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'];
-const ESM_TO_TS = { '.js': ['.ts', '.tsx'], '.jsx': ['.tsx'], '.mjs': ['.mts'], '.cjs': ['.cts'] };
+const ESM_TO_TS = { '.js': ['.ts', '.tsx', '.d.ts'], '.jsx': ['.tsx', '.d.ts'], '.mjs': ['.mts', '.d.mts'], '.cjs': ['.cts', '.d.cts'] };
 const BUILD_DIR = /^(?:dist|build|out|lib|es|esm|cjs|umd|\.next|public\/build)\//;
 
 export function buildProjectIndex(files, manifest) {
@@ -34,17 +34,20 @@ export function resolveJsSpecifier(index, from, rawSpec, ctx = {}) {
   const spec = rawSpec.replace(/[?#].*$/, '');
   if (!spec) return { status: 'unknown' };
   const relative = spec.startsWith('./') || spec.startsWith('../') || spec === '.' || spec === '..';
+  // URL and scheme imports (https:, data:, virtual:, bun:, protocol-relative //) are not local files or npm packages.
+  if (spec.startsWith('//') || (/^[a-z][a-z0-9+.-]*:/i.test(spec) && !spec.startsWith('node:'))) return { status: 'url', target: null };
   if (!relative && !spec.startsWith('/')) {
     if (isNodeBuiltin(spec)) return { status: 'builtin', package: spec.replace(/^node:/, '') };
-    for (const alias of ctx.aliases || []) {
+    // Like TypeScript, only the best (exact, then longest-prefix) pattern is tried; aliases are pre-sorted.
+    const alias = (ctx.aliases || []).find(a => a.match(spec) !== null);
+    if (alias) {
       const m = alias.match(spec);
-      if (m !== null) {
-        for (const target of alias.targets) {
-          const r = resolveFile(index, target.replace('*', m));
-          if (r) return { ...r, via: `alias ${alias.pattern}` };
-        }
-        return { status: 'missing', base: alias.targets[0].replace('*', m), via: `alias ${alias.pattern}` };
+      for (const target of alias.targets) {
+        const r = resolveFile(index, target.replace('*', m));
+        if (r) return { ...r, via: `alias ${alias.pattern}` };
       }
+      // A catch-all "*" mapping (typically extra typings) falls back to normal package resolution, as tsc does.
+      if (!alias.catchAll && alias.targets.length) return { status: 'missing', base: alias.targets[0].replace('*', m), via: `alias ${alias.pattern}` };
     }
     const pkg = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0];
     const workspace = ctx.workspacePackages?.get(pkg);
@@ -58,9 +61,24 @@ export function resolveJsSpecifier(index, from, rawSpec, ctx = {}) {
   }
   const base = spec.startsWith('/') ? spec.slice(1) : joinRelative(dirname(from), spec);
   if (base === null) return { status: 'escapes-root' };
-  if (spec.endsWith('/') && (base === '' || index.dirs.has(base))) return { status: 'directory', target: base || '.' };
+  if (spec.endsWith('/')) {
+    const r = resolveDirectory(index, base);
+    // new URL('../', import.meta.url) names a folder, not a module: an index file is not required there.
+    if (r?.status === 'directory-without-index' && ctx.kind === 'url-asset') return { status: 'directory', target: r.target };
+    return r || { status: 'missing', base: base || '.' };
+  }
   const r = resolveFile(index, base);
   return r || { status: 'missing', base };
+}
+
+// A specifier ending in "/" names a directory: only its index file or package.json entry can satisfy it.
+function resolveDirectory(index, base) {
+  const prefix = base ? base + '/' : '';
+  for (const e of JS_EXTS) { const r = lookup(index, prefix + 'index' + e); if (r && r.status !== 'case-mismatch') return r; }
+  const pkgJson = index.loaded.get(prefix + 'package.json');
+  if (pkgJson) { try { const main = JSON.parse(pkgJson.content); const entry = main.module || main.main; if (typeof entry === 'string') { const r = resolveFile(index, joinRelative(base, entry)); if (r) return r; } } catch { /* reported elsewhere */ } }
+  if (base === '' || index.dirs.has(base)) return { status: 'directory-without-index', target: base || '.' };
+  return null;
 }
 
 function resolveFile(index, base) {
@@ -89,17 +107,26 @@ function resolveFile(index, base) {
 }
 
 // ---------------------------------------------------------------- Python module resolution
-function pythonRoots(index, pyFiles) {
+// Source roots for sys.path: the project root, conventional source folders and the folder above each top-level
+// package. withScriptDirs adds every file's own folder (the sandbox mounts them all, since any file may be run as a script).
+function pythonRoots(index, pyFiles, withScriptDirs = true) {
   const roots = new Set(['']);
   for (const f of pyFiles) {
     let d = dirname(f.path);
     while (d && index.known.has(d + '/__init__.py')) d = dirname(d);
     roots.add(d);
-    roots.add(dirname(f.path));
+    if (withScriptDirs) roots.add(dirname(f.path));
   }
   for (const r of ['src', 'app', 'lib']) if (index.dirs.has(r)) roots.add(r);
   return [...roots];
 }
+
+// A file's own folder is on sys.path only when it runs as a script, which a module inside a regular package does not:
+// there, `import sibling` raises ModuleNotFoundError (Python 3 has no implicit relative imports).
+const pythonRootsFor = (index, baseRoots, path) => {
+  const own = dirname(path);
+  return own && !baseRoots.includes(own) && !index.known.has(own + '/__init__.py') ? [own, ...baseRoots] : baseRoots;
+};
 
 function resolvePyModule(index, roots, dotted) {
   const rel = dotted.split('.').join('/');
@@ -112,6 +139,14 @@ function resolvePyModule(index, roots, dotted) {
     if (index.dirs.has(prefix + rel)) return { status: 'namespace-package', target: prefix + rel, root };
   }
   return null;
+}
+
+// Regular-package depth of a module (directories with __init__.py). "closed" means the top package sits directly
+// in the project root or src/ without its own __init__.py, so nothing (not even a namespace package) can sit above it.
+function pythonPackageDepth(index, path) {
+  let d = dirname(path), depth = 0, top = null;
+  while (index.known.has((d ? d + '/' : '') + '__init__.py')) { depth++; top = d; if (!d) return { depth, closed: false, top }; d = dirname(d); }
+  return { depth, top, closed: depth > 0 && (d === '' || d === 'src') };
 }
 
 function pythonModuleName(index, path) {
@@ -144,10 +179,12 @@ export function analyzeIntegration(ctx) {
       const baseDir = joinRelative(dirname(f.path), co.baseUrl || '.');
       for (const [pattern, targets] of Object.entries(co.paths || {})) {
         const re = new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace('*', '(.*)') + '$');
-        aliases.push({ pattern, match: s => { const m = re.exec(s); return m ? (m[1] ?? '') : null; }, targets: (Array.isArray(targets) ? targets : []).map(t => joinRelative(baseDir, t)).filter(Boolean) });
+        const star = pattern.indexOf('*');
+        aliases.push({ pattern, catchAll: star === 0, rank: star < 0 ? Infinity : star, match: s => { const m = re.exec(s); return m ? (m[1] ?? '') : null; }, targets: (Array.isArray(targets) ? targets : []).map(t => joinRelative(baseDir, t)).filter(Boolean) });
       }
     } catch { /* reported by the config analyzer */ }
   }
+  aliases.sort((a, b) => b.rank - a.rank);
   const jsCtx = { aliases, workspacePackages };
 
   // ---- JS/TS import resolution
@@ -157,7 +194,7 @@ export function analyzeIntegration(ctx) {
   for (const f of jsFiles) {
     for (const imp of perFile.get(f.path).imports) {
       if (!imp.specifier) { edges.push({ from: f.path, to: null, specifier: null, kind: imp.kind, status: 'computed', line: imp.line }); continue; }
-      const r = resolveJsSpecifier(index, f.path, imp.specifier, jsCtx);
+      const r = resolveJsSpecifier(index, f.path, imp.specifier, { ...jsCtx, kind: imp.kind });
       const edge = { from: f.path, to: r.target || null, specifier: imp.specifier, kind: imp.kind, status: r.status, line: imp.line, package: r.package || null, typeOnly: imp.kind === 'type' };
       edges.push(edge);
       if (r.status === 'resolved' || r.status === 'resolved-unanalyzed') resolvedCount++;
@@ -200,6 +237,7 @@ export function analyzeIntegration(ctx) {
   // ---- Python import resolution and cross-module contracts
   const pyFiles = files.filter(f => f.language === 'python' && perFile.get(f.path)?.outline);
   const roots = pythonRoots(index, pyFiles);
+  const baseRoots = pythonRoots(index, pyFiles, false);
   const moduleNames = new Map(pyFiles.map(f => [f.path, pythonModuleName(index, f.path)]));
   const pyExternal = new Map();
   let pyResolved = 0, pyContractChecks = 0;
@@ -213,8 +251,9 @@ export function analyzeIntegration(ctx) {
       if (imp.level > 0) {
         let base = dirname(f.path);
         for (let k = 1; k < imp.level; k++) { if (!base) { base = null; break; } base = dirname(base); }
-        if (base === null) {
-          add({ ...where, rule: 'PY_IMPORT_UNRESOLVED', title: 'Relative import beyond the top-level package', category: 'integration', severity: 'high', verification: 'high-confidence', rootCause: `"${'.'.repeat(imp.level)}${imp.module}" climbs above the project root.`, actual: 'ImportError: attempted relative import beyond top-level package', suggestion: 'Use fewer leading dots or an absolute import.' });
+        const depth = pythonPackageDepth(index, f.path);
+        if (base === null || (depth.closed && depth.depth > 0 && imp.level > depth.depth)) {
+          add({ ...where, rule: 'PY_IMPORT_UNRESOLVED', title: 'Relative import beyond the top-level package', category: 'integration', severity: 'high', verification: 'high-confidence', rootCause: base === null ? `"${'.'.repeat(imp.level)}${imp.module}" climbs above the project root.` : `"${'.'.repeat(imp.level)}${imp.module}" needs ${imp.level - 1} parent package(s), but ${f.path} is only ${depth.depth} package level(s) deep (top-level package ${depth.top}/ sits directly in a source root).`, actual: 'ImportError: attempted relative import beyond top-level package', suggestion: 'Use fewer leading dots or an absolute import.', affected: [f.path] });
           continue;
         }
         const rel = imp.module ? imp.module.split('.').join('/') : '';
@@ -225,11 +264,12 @@ export function analyzeIntegration(ctx) {
           continue;
         }
       } else {
-        const r = resolvePyModule(index, roots, dotted);
+        const fileRoots = pythonRootsFor(index, baseRoots, f.path);
+        const r = resolvePyModule(index, fileRoots, dotted);
         if (r) target = r;
         else {
           const top = dotted.split('.')[0];
-          const localTop = resolvePyModule(index, roots, top);
+          const localTop = resolvePyModule(index, fileRoots, top);
           if (localTop) {
             add({ ...where, rule: 'PY_IMPORT_UNRESOLVED', title: `Module "${dotted}" not found in local package "${top}"`, category: 'integration', severity: 'high', verification: 'high-confidence', rootCause: `"${top}" resolves to ${localTop.target}, but no submodule matches ${dotted}.`, actual: `ModuleNotFoundError: No module named '${dotted}'`, suggestion: 'Correct the module path or add the missing module.', affected: [f.path, localTop.target] });
           } else if (!PYTHON_STDLIB.has(top)) {
@@ -297,7 +337,8 @@ export function analyzeIntegration(ctx) {
   const cycles = findCycles(internal);
   for (const cycle of cycles.slice(0, 25)) {
     const first = internal.find(e => e.from === cycle[0] && e.to === cycle[1 % cycle.length]);
-    add({ file: cycle[0], line: first?.line || 1, column: 1, rule: 'IMPORT_CYCLE', title: `Circular import across ${cycle.length} modules`, category: 'integration', severity: 'low', verification: 'potential', confidence: 'medium', rootCause: `${[...cycle, cycle[0]].join(' → ')}. Code that runs during module initialization and reads a binding from this cycle can see undefined (CommonJS), a TDZ ReferenceError (ES modules) or a partially initialized module (Python).`, suggestion: 'Move shared definitions into a module with no back-reference, or defer the access until after initialization.', affected: cycle, tags: [`key:cycle:${cycle.join('|')}`] });
+    const members = cycle.members || cycle;
+    add({ file: cycle[0], line: first?.line || 1, column: 1, rule: 'IMPORT_CYCLE', title: `Circular import across ${cycle.length} modules`, category: 'integration', severity: 'low', verification: 'potential', confidence: 'medium', rootCause: `${[...cycle, cycle[0]].join(' → ')}.${members.length > cycle.length ? ` These modules belong to a larger group of ${members.length} mutually dependent modules (${members.slice(0, 12).join(', ')}${members.length > 12 ? ', …' : ''}).` : ''} Code that runs during module initialization and reads a binding from this cycle can see undefined (CommonJS), a TDZ ReferenceError (ES modules) or a partially initialized module (Python).`, suggestion: 'Move shared definitions into a module with no back-reference, or defer the access until after initialization.', affected: members, tags: [`key:cycle:${cycle.join('|')}`] });
   }
   check('cycles', 'Circular dependency detection', internal.length ? 'completed' : 'not-applicable', `${cycles.length} cycle(s)`);
 
@@ -359,19 +400,35 @@ function findCycles(edges) {
     }
   };
   for (const v of adj.keys()) if (!idx.has(v)) strong(v);
-  // Present each SCC as a concrete cycle path when possible.
-  return sccs.map(scc => {
-    const set = new Set(scc);
-    const path = [scc[0]];
-    const seen = new Set(path);
-    let cur = scc[0];
-    for (;;) {
-      const next = (adj.get(cur) || []).find(n => set.has(n) && !seen.has(n));
-      if (!next) break;
-      path.push(next); seen.add(next); cur = next;
+  // Present each SCC as a real cycle through its first module: every consecutive pair, and last → first, is an
+  // existing edge. A bounded DFS prefers the longest such cycle; BFS guarantees one (the shortest) otherwise.
+  return sccs.map(scc => Object.defineProperty(cyclePath(scc, adj), 'members', { value: scc, enumerable: false }));
+}
+
+function cyclePath(scc, adj) {
+  const set = new Set(scc), start = scc[0];
+  const next = v => (adj.get(v) || []).filter(n => set.has(n));
+  let best = null, steps = 0;
+  const path = [start], seen = new Set(path);
+  const dfs = cur => {
+    for (const n of next(cur)) {
+      if (++steps > 2000 || best?.length === scc.length) return;
+      if (n === start) { if (!best || path.length > best.length) best = [...path]; continue; }
+      if (seen.has(n)) continue;
+      path.push(n); seen.add(n); dfs(n); path.pop(); seen.delete(n);
     }
-    return path;
-  });
+  };
+  dfs(start);
+  if (best) return best;
+  const prev = new Map([[start, null]]), queue = [start];
+  while (queue.length) {
+    const v = queue.shift();
+    for (const n of next(v)) {
+      if (n === start) { const out = []; for (let x = v; x !== null; x = prev.get(x)) out.unshift(x); return out; }
+      if (!prev.has(n)) { prev.set(n, v); queue.push(n); }
+    }
+  }
+  return [...scc];
 }
 
 function checkDependencies({ packages, externalUse, nearestPackage, files, add, index, check }) {
@@ -474,7 +531,8 @@ function checkPackageTargets({ packages, index, add, perFile, files, check }) {
         checked++;
         const path = joinRelative(pkg.dir, m[1]);
         if (!path || lookup(index, path)?.status?.startsWith('resolved')) continue;
-        add({ file: pkg.path, line: lineOfKey(index, pkg.path, name), column: 1, rule: 'PKG_SCRIPT_MISSING_FILE', title: `Script "${name}" runs a missing file`, category: 'config', severity: 'medium', verification: 'high-confidence', rootCause: `"${name}": "${command}" references ${m[1]}, which is not in the project.`, actual: `npm run ${name} fails with "Cannot find module".`, suggestion: 'Fix the path in the script.' });
+        const generated = BUILD_DIR.test(path.slice(pkg.dir ? pkg.dir.length + 1 : 0)) && hasBuild;
+        add({ file: pkg.path, line: lineOfKey(index, pkg.path, name), column: 1, rule: 'PKG_SCRIPT_MISSING_FILE', title: `Script "${name}" runs a missing file`, category: 'config', severity: generated ? 'info' : 'medium', verification: generated ? 'potential' : 'high-confidence', rootCause: `"${name}": "${command}" references ${m[1]}, which is not in the project.${generated ? ' It is inside a build-output directory and a build script exists, so it is probably generated.' : ''}`, actual: generated ? `npm run ${name} fails only if the project was not built first.` : `npm run ${name} fails with "Cannot find module".`, suggestion: generated ? 'Run the build before this script (for example a pre-script), or ignore if your workflow always builds first.' : 'Fix the path in the script.' });
       }
     }
     // Module-format mismatch: CommonJS syntax inside an ES-module package.
@@ -516,10 +574,11 @@ function checkWebReferences({ files, index, add, check, edges }) {
     const clean = value.trim().replace(/[?#].*$/, '');
     if (!clean || external.test(clean) || clean.includes('{{') || clean.includes('${') || clean.includes('<%')) return;
     refs++;
-    const candidates = clean.startsWith('/') ? [clean.slice(1), joinRelative(dirname(file.path), '.' + clean)] : [joinRelative(dirname(file.path), clean)];
+    // Root-relative URLs are served from the project root, the page's folder or a static "public/" folder (Vite, CRA, Next.js).
+    const candidates = clean.startsWith('/') ? [clean.slice(1), joinRelative(dirname(file.path), '.' + clean), 'public' + clean, joinRelative(dirname(file.path), './public' + clean)] : [joinRelative(dirname(file.path), clean)];
     for (const c of candidates) { if (c === null) continue; const r = lookup(index, c) || (index.dirs.has(c) && kind === 'link' ? { status: 'resolved' } : null); if (r && r.status !== 'case-mismatch') { if (r.target && /\.(?:[cm]?js|ts)$/.test(r.target)) edges.push({ from: file.path, to: r.target, specifier: value, kind: 'html-script', status: r.status, line }); return; } }
     const generated = BUILD_DIR.test(candidates[0] || '') || /(?:^|\/)(?:dist|build)\//.test(clean);
-    add({ file: file.path, line, column: 1, excerpt: new LineIndex(file.content).lineText(line).trim(), rule: 'BROKEN_REFERENCE', title: `Referenced ${kind} "${value}" does not exist`, category: 'integration', severity: generated ? 'low' : kind === 'script' || kind === 'stylesheet' ? 'high' : 'medium', verification: generated ? 'potential' : 'high-confidence', rootCause: `${file.path} references ${clean}, which is not part of the project${clean.startsWith('/') ? ' (root-relative paths were resolved against the project root and the file\'s directory)' : ''}.`, actual: 'The browser receives HTTP 404 for this resource.', suggestion: 'Correct the path or add the missing asset.', affected: [file.path] });
+    add({ file: file.path, line, column: 1, excerpt: new LineIndex(file.content).lineText(line).trim(), rule: 'BROKEN_REFERENCE', title: `Referenced ${kind} "${value}" does not exist`, category: 'integration', severity: generated ? 'low' : kind === 'script' || kind === 'stylesheet' ? 'high' : 'medium', verification: generated ? 'potential' : 'high-confidence', rootCause: `${file.path} references ${clean}, which is not part of the project${clean.startsWith('/') ? ' (root-relative paths were resolved against the project root, the file\'s directory and public/)' : ''}.`, actual: 'The browser receives HTTP 404 for this resource.', suggestion: 'Correct the path or add the missing asset.', affected: [file.path] });
   };
   for (const f of files) {
     if (f.language === 'html' || f.language === 'vue' || f.language === 'svelte') {

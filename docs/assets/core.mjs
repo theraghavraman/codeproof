@@ -97,7 +97,8 @@ export function findPatches(files,findings){
   const out=[];
   for(const f of findings){if(!f.autofix)continue;const file=files.find(x=>x.path===f.file);if(!file)continue;
     const original=file.content.split('\n')[f.line-1];if(original===undefined)continue;
-    const safe=f.autofix==='remove-debugger'?/^\s*debugger\s*;?\s*$/.test(original):/^\s*console\.(?:log|debug)\(.*\)\s*;?\s*$/.test(original);
+    const bare=original.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`/g,'""');
+    const safe=f.autofix==='remove-debugger'?/^\s*debugger\s*;?\s*$/.test(original):/^\s*console\.(?:log|debug)\(.*\)\s*;?\s*$/.test(original)&&!/;\s*\S/.test(bare.replace(/;\s*$/,''));
     if(!safe)continue;
     out.push({id:f.id,file:f.file,line:f.line,title:f.autofix==='remove-debugger'?'Remove debugger statement':'Remove standalone console debug',reason:'Deterministic cleanup, but still requires regression testing.',before:original,after:''});
   }
@@ -108,11 +109,22 @@ export function applyPatch(files,patch){
 }
 export function summarize(results){return {total:results.length,passed:results.filter(x=>x.status==='passed').length,failed:results.filter(x=>x.status==='failed').length,warnings:results.filter(x=>x.status==='warning').length,errors:results.filter(x=>x.status==='error').length};}
 export function dependencyEdges(dependencies){
-  const paths=Object.keys(dependencies),edges=[];
+  const paths=new Set(Object.keys(dependencies)),edges=[],JS_EXT=['.js','.jsx','.ts','.tsx','.mjs','.cjs','.mts','.cts'];
+  const join=(parts,rel)=>{const out=[...parts];for(const part of rel)if(part==='..')out.pop();else if(part&&part!=='.')out.push(part);return out.join('/');};
   for(const [from,toList] of Object.entries(dependencies))for(const target of toList){
-    const parts=from.split('/').slice(0,-1);if(target.startsWith('.'))for(const part of target.split('/')){if(part==='..')parts.pop();else if(part!=='.')parts.push(part);}
-    const resolved=parts.join('/'),internal=target.startsWith('.')?paths.find(p=>p===resolved||p.replace(/\.(jsx?|tsx?|py)$/,'')===resolved||p.replace(/\.(jsx?|tsx?)$/,'')===resolved.replace(/\.(jsx?|mjs|cjs)$/,'')):null;
-    edges.push({from,to:internal|| (target.startsWith('.')?resolved:target),kind:internal?'internal':'external'});
+    const dir=from.split('/').slice(0,-1);let resolved=null,candidates=[];
+    if(/\.py$/.test(from)){
+      // Python: ".utils" is utils beside this module, "..core" one package up, "pkg.mod" from the project root.
+      const level=/^\.*/.exec(target)[0].length,mod=target.slice(level).split('.').filter(Boolean);
+      const base=level?dir.slice(0,Math.max(0,dir.length-(level-1))):[];
+      if(level||mod.length){resolved=[...base,...mod].join('/');candidates=mod.length?[resolved+'.py',resolved+'/__init__.py']:[[...base,'__init__.py'].join('/')];}
+    }else if(target.startsWith('.')){
+      resolved=join(dir,target.split('/'));
+      const stem=resolved.replace(/\.(?:jsx?|mjs|cjs)$/,'');
+      candidates=[resolved,...JS_EXT.map(e=>resolved+e),...JS_EXT.map(e=>stem+e),...JS_EXT.map(e=>resolved+'/index'+e)];
+    }
+    const internal=candidates.find(c=>paths.has(c))||null;
+    edges.push({from,to:internal||(target.startsWith('.')&&resolved!==null?resolved:target),kind:internal?'internal':'external'});
   }return edges;
 }
 export function failsPolicy(analysis,policy){

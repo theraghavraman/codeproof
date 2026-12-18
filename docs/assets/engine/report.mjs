@@ -25,21 +25,32 @@ export function buildReport(scan) {
   };
 }
 
-const esc = s => String(s ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+// Untrusted text (file names, titles, messages, test names) is rendered inline: line breaks collapse to spaces and
+// Markdown/HTML punctuation is backslash-escaped, so it cannot start headings, lists, links, tables or raw HTML.
+const esc = s => String(s ?? '').replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/[\\`*_{}[\]()<>#+!|~&]/g, '\\$&');
+// Code span whose fence is longer than any backtick run inside the text (CommonMark), padded when needed.
+const code = s => {
+  const text = String(s ?? '').replace(/[\r\n\u2028\u2029]+/g, ' ');
+  const fence = '`'.repeat(Math.max(0, ...(text.match(/`+/g) || []).map(r => r.length)) + 1);
+  const pad = /^`|`$|^ .* $/.test(text) ? ' ' : '';
+  return `${fence}${pad}${text}${pad}${fence}`;
+};
+// SARIF artifact locations are URI references: percent-encode each path segment (spaces, #, %, ?, backticks…).
+const fileUri = path => String(path).split('/').map(encodeURIComponent).join('/');
 
 export function reportMarkdown(scan) {
   const c = scan.coverage;
   const lines = [];
-  lines.push(`# CodeProof scan report — ${scan.project.name}`, '', `Generated ${scan.generatedAt} · engine ${scan.engineVersion} · schema ${scan.schema}`, '');
-  lines.push('## Verdict', '', `**${c.verdict.state === 'no-findings' ? 'No findings in the checks that ran' : c.verdict.incomplete ? 'Verification incomplete' : 'Defects found'}.** ${c.verdict.message}`, '');
-  if (c.verdict.reasons.length) lines.push(...c.verdict.reasons.map(r => `- ${r}`), '');
+  lines.push(`# CodeProof scan report — ${esc(scan.project.name)}`, '', `Generated ${esc(scan.generatedAt)} · engine ${esc(scan.engineVersion)} · schema ${esc(scan.schema)}`, '');
+  lines.push('## Verdict', '', `**${c.verdict.state === 'no-findings' ? 'No findings in the checks that ran' : c.verdict.incomplete ? 'Verification incomplete' : 'Defects found'}.** ${esc(c.verdict.message)}`, '');
+  if (c.verdict.reasons.length) lines.push(...c.verdict.reasons.map(r => `- ${esc(r)}`), '');
   lines.push('## Coverage', '', '| Measure | Covered | Of | % | Definition |', '|---|---:|---:|---:|---|');
   for (const r of c.ratios) lines.push(`| ${esc(r.label)} | ${r.numerator} | ${r.denominator} | ${r.percent ?? '—'} | ${esc(r.definition)} |`);
   lines.push('', `Files discovered: ${c.files.discovered} · ingested: ${c.files.ingested} · recognized source: ${c.files.recognizedSource} · parse failures: ${c.files.parseFailures} · skipped: ${c.files.skipped} · heuristic-only: ${c.files.heuristicOnly}`, '');
-  if (Object.keys(c.files.skippedReasons).length) { lines.push('### Skipped or limited', ''); for (const [k, v] of Object.entries(c.files.skippedReasons)) lines.push(`- ${v} × ${k}`); lines.push(''); }
+  if (Object.keys(c.files.skippedReasons).length) { lines.push('### Skipped or limited', ''); for (const [k, v] of Object.entries(c.files.skippedReasons)) lines.push(`- ${v} × ${esc(k)}`); lines.push(''); }
   lines.push('## Analysis engines', '', '| Engine | Status | Files | Notes |', '|---|---|---:|---|');
-  for (const r of scan.analyzerRuns) lines.push(`| ${esc(r.label)} | ${r.status} | ${r.files} | ${esc(r.detail || (r.failures.length ? `${r.failures.length} failure(s)` : ''))} |`);
-  if (c.blocked.length) { lines.push('', '## Checks blocked by missing capabilities', ''); for (const b of c.blocked.slice(0, 80)) lines.push(`- ${b.capability}${b.files ? ` (${b.files} file(s))` : ''}${b.reason ? `: ${b.reason}` : ''}`); }
+  for (const r of scan.analyzerRuns) lines.push(`| ${esc(r.label)} | ${esc(r.status)} | ${r.files} | ${esc(r.detail || (r.failures.length ? `${r.failures.length} failure(s)` : ''))} |`);
+  if (c.blocked.length) { lines.push('', '## Checks blocked by missing capabilities', ''); for (const b of c.blocked.slice(0, 80)) lines.push(`- ${esc(b.capability)}${b.files ? ` (${b.files} file(s))` : ''}${b.reason ? `: ${esc(b.reason)}` : ''}`); }
   if (scan.runtime?.enabled) {
     const rt = scan.runtime;
     lines.push('', '## Runtime and tests', '', `- Tests discovered: ${rt.testsDiscovered}; executed: ${rt.testsExecuted}; passed: ${rt.testsPassed}; failed: ${rt.testsFailed}; blocked: ${rt.testsBlocked}`, `- Generated cases: ${rt.testsGenerated}; executed: ${rt.generatedExecuted}; functions probed: ${rt.functionsProbed} of ${rt.functionsEligible} eligible`, `- Modules loaded: ${rt.modulesLoaded} of ${rt.modulesEligible}; time limits hit: ${rt.timeouts}`);
@@ -51,24 +62,24 @@ export function reportMarkdown(scan) {
     if (!list.length) continue;
     lines.push(`### ${VERIFICATION[v]} (${list.length})`, '');
     for (const f of list.slice(0, 400)) {
-      lines.push(`- **${SEVERITY_LABELS[f.severity]}** · ${CATEGORIES[f.category]} · \`${f.id}\` — ${f.title}${f.file ? ` — \`${f.file}${f.line ? `:${f.line}${f.column ? `:${f.column}` : ''}` : ''}\`` : ''}`);
-      if (f.rootCause) lines.push(`  - Cause: ${f.rootCause}`);
-      if (f.trigger) lines.push(`  - Trigger: ${f.trigger}`);
-      if (f.actual) lines.push(`  - Actual: ${f.actual}${f.expected ? ` · Expected: ${f.expected}` : ''}`);
-      if (f.suggestion) lines.push(`  - Suggested correction: ${f.suggestion}`);
-      if (f.regressionTest?.code) lines.push(`  - Regression test: generated for \`${f.regressionTest.path}\` (code in the JSON report)`);
-      lines.push(`  - Analyzer: ${f.analyzers.join(', ')} · confidence ${f.confidence}`);
+      lines.push(`- **${esc(SEVERITY_LABELS[f.severity] || f.severity)}** · ${esc(CATEGORIES[f.category] || f.category)} · ${code(f.id)} — ${esc(f.title)}${f.file ? ` — ${code(`${f.file}${f.line ? `:${f.line}${f.column ? `:${f.column}` : ''}` : ''}`)}` : ''}`);
+      if (f.rootCause) lines.push(`  - Cause: ${esc(f.rootCause)}`);
+      if (f.trigger) lines.push(`  - Trigger: ${esc(f.trigger)}`);
+      if (f.actual) lines.push(`  - Actual: ${esc(f.actual)}${f.expected ? ` · Expected: ${esc(f.expected)}` : ''}`);
+      if (f.suggestion) lines.push(`  - Suggested correction: ${esc(f.suggestion)}`);
+      if (f.regressionTest?.code) lines.push(`  - Regression test: generated for ${code(f.regressionTest.path)} (code in the JSON report)`);
+      lines.push(`  - Analyzer: ${esc(f.analyzers.join(', '))} · confidence ${esc(f.confidence)}`);
     }
     if (list.length > 400) lines.push(`- … ${list.length - 400} more in the JSON report.`);
     lines.push('');
   }
   lines.push('## Capabilities by language', '', `| Language | ${Object.values(CAPABILITY_LABELS).join(' | ')} |`, `|---|${Object.keys(CAPABILITY_LABELS).map(() => '---').join('|')}|`);
-  for (const row of scan.capabilities) lines.push(`| ${row.language} | ${Object.keys(CAPABILITY_LABELS).map(k => row.capabilities[k]?.level || 'unavailable').join(' | ')} |`);
+  for (const row of scan.capabilities) lines.push(`| ${esc(row.language)} | ${Object.keys(CAPABILITY_LABELS).map(k => row.capabilities[k]?.level || 'unavailable').join(' | ')} |`);
   if (scan.authorship) {
     const a = scan.authorship;
-    lines.push('', '## Authorship estimate (secondary, heuristic)', '', `Estimate: **${a.label}** (confidence ${a.confidence}; ${a.estimateType} estimate, not a probability). ${a.note || ''}`, '', ...a.limitations.map(l => `- ${l}`));
+    lines.push('', '## Authorship estimate (secondary, heuristic)', '', `Estimate: **${esc(a.label)}** (confidence ${esc(a.confidence)}; ${esc(a.estimateType)} estimate, not a probability). ${esc(a.note || '')}`, '', ...a.limitations.map(l => `- ${esc(l)}`));
   }
-  lines.push('', '## Limitations', '', ...scan.limitations.map(l => `- ${l}`), '', '_Generated locally in the browser; nothing was uploaded._', '');
+  lines.push('', '## Limitations', '', ...scan.limitations.map(l => `- ${esc(l)}`), '', '_Generated locally in the browser; nothing was uploaded._', '');
   return lines.join('\n');
 }
 
@@ -84,7 +95,7 @@ export function reportSarif(scan) {
         ruleId: f.rule,
         level: SARIF_LEVEL[f.severity] || 'warning',
         message: { text: `${f.title}. ${f.rootCause}`.slice(0, 2000) },
-        locations: f.file ? [{ physicalLocation: { artifactLocation: { uri: f.file }, region: { startLine: f.line || 1, startColumn: f.column || 1 } } }] : [],
+        locations: f.file ? [{ physicalLocation: { artifactLocation: { uri: fileUri(f.file) }, region: { startLine: f.line || 1, startColumn: f.column || 1 } } }] : [],
         partialFingerprints: { codeproofId: f.id },
         properties: { verification: f.verification, confidence: f.confidence, category: f.category, analyzers: f.analyzers },
       })),

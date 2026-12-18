@@ -1,6 +1,8 @@
 // Static catalogs used to tell standard-library modules apart from third-party dependencies.
 
-export const NODE_BUILTINS = new Set('assert assert/strict async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns dns/promises domain events fs fs/promises http http2 https inspector inspector/promises module net os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises repl stream stream/consumers stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty url util util/types v8 vm wasi worker_threads zlib test sqlite sea'.split(' '));
+export const NODE_BUILTINS = new Set('assert assert/strict async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns dns/promises domain events fs fs/promises http http2 https inspector inspector/promises module net os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises repl stream stream/consumers stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty url util util/types v8 vm wasi worker_threads zlib'.split(' '));
+// Built-ins that exist only under the node: scheme; a bare "test" or "sqlite" is an npm package.
+export const NODE_PREFIX_ONLY_BUILTINS = new Set(['test', 'test/reporters', 'sqlite', 'sea']);
 export const isNodeBuiltin = spec => spec.startsWith('node:') || NODE_BUILTINS.has(spec) || NODE_BUILTINS.has(spec.split('/')[0]);
 
 // CPython standard library (3.8 through 3.14), including modules removed in recent versions so that

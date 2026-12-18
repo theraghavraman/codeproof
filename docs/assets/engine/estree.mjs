@@ -204,7 +204,12 @@ function convertTs(ts, sf, anyKeywords) {
       case K.ShorthandPropertyAssignment: { const key = c(node.name); return { type: 'Property', key, value: key, kind: 'init', shorthand: true, computed: false, ...L() }; }
       case K.ArrayBindingPattern: return { type: 'ArrayPattern', elements: list(node.elements), ...L() };
       case K.ObjectBindingPattern: return { type: 'ObjectPattern', properties: list(node.elements), ...L() };
-      case K.BindingElement: return { type: 'Property', key: node.propertyName ? c(node.propertyName) : c(node.name), value: node.initializer ? { type: 'AssignmentPattern', left: c(node.name), right: c(node.initializer), ...L() } : c(node.name), kind: 'init', ...L() };
+      case K.BindingElement: {
+        const value = node.initializer ? { type: 'AssignmentPattern', left: c(node.name), right: c(node.initializer), ...L() } : c(node.name);
+        if (node.dotDotDotToken) return { type: 'RestElement', argument: value, ...L() };
+        if (node.parent?.kind === K.ArrayBindingPattern) return value;
+        return { type: 'Property', key: node.propertyName ? c(node.propertyName) : c(node.name), value, kind: 'init', ...L() };
+      }
       case K.OmittedExpression: return null;
       case K.ImportDeclaration: {
         const clause = node.importClause;
