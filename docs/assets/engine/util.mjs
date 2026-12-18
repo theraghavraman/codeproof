@@ -128,6 +128,21 @@ export function clampText(text, max = 400) {
   return s.length > max ? s.slice(0, max - 1) + '…' : s;
 }
 
+// Whether an identifier names a security-sensitive value, judged on its words (camelCase, snake_case, kebab)
+// rather than substrings, so "author" or "session_count" are not mistaken for "auth" or a session id.
+const STRONG_WORD = /^(?:tokens?|secrets?|passw(?:or)?ds?|passphrases?|pwd|salts?|nonces?|otps?|csrf|xsrf|credentials?|creds|apikeys?|privkey|signing)$/;
+const STRONG_STEM = /(?:tokens?|secrets?|passw(?:or)?ds?|passphrases?|nonces?|credentials?|apikeys?)$/;
+const WEAK_WORD = /^(?:auth|authn|authz|authentication|authorization|sessions?|sess|login|reset|verification|verify|invite|magic|recovery|api)$/;
+const ID_WORD = /^(?:ids?|sid|keys?|codes?|cookies?|hash|sig|signature|ticket|pin|hmac|iv)$/;
+export function isSensitiveName(name) {
+  const words = String(name || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (!words.length) return false;
+  if (words.some(w => STRONG_WORD.test(w) || (w.length > 5 && STRONG_STEM.test(w)))) return true;
+  if (words.some(w => /^(?:sessionid|sessionkey|authcode|authkey)s?$/.test(w))) return true;
+  const weak = words.some(w => WEAK_WORD.test(w));
+  return weak && (words.length === 1 ? words[0] !== 'api' && words[0] !== 'login' : words.some(w => ID_WORD.test(w)));
+}
+
 export const isIdentifier = name => typeof name === 'string' && /^[A-Za-z_$][\w$]*$/.test(name);
 
 export function throwIfAborted(signal) {

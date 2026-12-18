@@ -12,8 +12,8 @@ const SYNTAX = {
   swift: { line: ['//'], block: [['/*', '*/']], strings: ['"'], triple: '"""', nestedBlock: true },
   c: { line: ['//'], block: [['/*', '*/']], strings: ['"', "'"], preprocessor: true },
   cpp: { line: ['//'], block: [['/*', '*/']], strings: ['"', "'"], preprocessor: true, cppRaw: true },
-  csharp: { line: ['//'], block: [['/*', '*/']], strings: ['"', "'"], verbatim: true, preprocessor: true },
-  php: { line: ['//', '#'], block: [['/*', '*/']], strings: ['"', "'"] },
+  csharp: { line: ['//'], block: [['/*', '*/']], strings: ['"', "'"], verbatim: true, preprocessor: true, rawQuotes: true },
+  php: { line: ['//', '#'], block: [['/*', '*/']], strings: ['"', "'"], heredoc: true, attributes: true },
   sql: { line: ['--'], block: [['/*', '*/']], strings: ["'", '"'] },
 };
 const PAIRS = { '(': ')', '[': ']', '{': '}' };
@@ -24,7 +24,7 @@ export function scanDelimiters(code, language) {
   const S = SYNTAX[language];
   if (!S) return { masked: code, errors: [], supported: false };
   const out = code.split('');
-  const stack = [], errors = [];
+  const stack = [], errors = [], directives = new Set();
   let i = 0;
   const blank = (a, b) => { for (let k = a; k < b && k < out.length; k++) if (out[k] !== '\n') out[k] = ' '; };
   while (i < code.length) {
@@ -32,9 +32,10 @@ export function scanDelimiters(code, language) {
     if (S.preprocessor && code[i] === '#' && /(?:^|\n)[ \t]*$/.test(code.slice(Math.max(0, i - 80), i))) {
       let j = i;
       while (j < code.length && !(code[j] === '\n' && code[j - 1] !== '\\')) j++;
-      blank(i, j); i = j; continue;
+      directives.add(i); blank(i, j); i = j; continue;
     }
-    const lc = S.line.find(p => code.startsWith(p, i));
+    // PHP 8 attributes (#[...]) are code, not '#' line comments.
+    const lc = S.line.find(p => code.startsWith(p, i) && !(S.attributes && p === '#' && code[i + 1] === '['));
     if (lc) { const j = code.indexOf('\n', i); blank(i, j < 0 ? code.length : j); i = j < 0 ? code.length : j; continue; }
     const bc = S.block.find(([o]) => code.startsWith(o, i));
     if (bc) {
@@ -59,8 +60,28 @@ export function scanDelimiters(code, language) {
       const end = code.indexOf(`)${delim}"`, paren);
       if (paren > 0 && end > 0 && delim.length <= 16) { blank(i, end + delim.length + 2); i = end + delim.length + 2; continue; }
     }
-    if (S.verbatim && code[i] === '@' && code[i + 1] === '"') {
-      let j = i + 2;
+    if (S.rawQuotes && code.startsWith('"""', i)) {
+      // C# 11 raw string literal: opened by three or more quotes and closed by the same number.
+      let n = 3;
+      while (code[i + n] === '"') n++;
+      const j = code.indexOf('"'.repeat(n), i + n);
+      if (j < 0) { errors.push({ message: 'Unterminated raw string literal', index: i }); blank(i, code.length); break; }
+      blank(i, j + n); i = j + n; continue;
+    }
+    if (S.heredoc && code.startsWith('<<<', i)) {
+      // PHP heredoc/nowdoc: the body runs to a line holding only the closing identifier (indentation allowed, PHP 7.3+).
+      const m = /^<<<[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\r?\n/.exec(code.slice(i, i + 80));
+      if (m) {
+        const close = new RegExp(`\\n[ \\t]*${m[2]}(?![A-Za-z0-9_])`, 'g');
+        close.lastIndex = i + m[0].length - 1;
+        const end = close.exec(code);
+        if (!end) { errors.push({ message: 'Unterminated heredoc', index: i }); blank(i, code.length); break; }
+        const stop = end.index + end[0].length;
+        blank(i, stop); i = stop; continue;
+      }
+    }
+    if (S.verbatim && ((code[i] === '@' && code[i + 1] === '"') || (code[i] === '@' && code[i + 1] === '$' && code[i + 2] === '"') || (code[i] === '$' && code[i + 1] === '@' && code[i + 2] === '"'))) {
+      let j = i + (code[i + 1] === '"' ? 2 : 3);
       while (j < code.length) { if (code[j] === '"' && code[j + 1] === '"') { j += 2; continue; } if (code[j] === '"') break; j++; }
       blank(i, j + 1); i = j + 1; continue;
     }
@@ -98,7 +119,7 @@ export function scanDelimiters(code, language) {
     i++;
   }
   for (const s of stack.slice(-3)) errors.push({ message: `'${s.ch}' is never closed`, index: s.index });
-  return { masked: out.join(''), errors, supported: true };
+  return { masked: out.join(''), errors, supported: true, directives };
 }
 
 const IMPORTS = {
@@ -136,13 +157,14 @@ export function analyzeGenericFile(file) {
     const p = lines.position(e.index);
     findings.push({ rule: 'DELIMITER_BALANCE', title: 'Unbalanced delimiter (heuristic)', category: 'syntax', severity: 'medium', verification: 'potential', confidence: 'medium', file: file.path, line: p.line, column: p.column, excerpt: lines.lineText(p.line).trim(), rootCause: `${e.message}. Detected by CodeProof's comment/string-aware scanner, not a ${file.language} compiler; preprocessor branches or macros can cause false positives.`, suggestion: 'Confirm with the language\'s compiler; balance the delimiter if the report is accurate.', analyzer: 'delimiter-scanner', dedupeKey: 'syntax' });
   }
-  const inCode = index => !scan.supported || ['c', 'cpp'].includes(file.language) || masked.slice(index, index + 40).trim() !== '';
+  // A position is code when the scanner left its character in place (comments and string contents are blanked).
+  const inCode = index => !scan.supported || masked[index] === code[index];
   for (const re of IMPORTS[file.language] || []) {
     re.lastIndex = 0;
     for (const m of code.matchAll(re)) {
       // Only accept imports whose keyword sits in code (not in a comment or string).
       const keyword = m.index + m[0].search(/\S/);
-      if (!inCode(keyword)) continue;
+      if (!(inCode(keyword) || scan.directives?.has(keyword))) continue;
       const p = lines.position(keyword);
       imports.push({ specifier: m[1], line: p.line, column: p.column, kind: /require_relative/.test(m[0]) ? 'relative' : 'static' });
     }
@@ -159,7 +181,9 @@ export function analyzeGenericFile(file) {
   }
   for (const [re, message, severity, verification] of RISKY[file.language] || []) {
     re.lastIndex = 0;
-    for (const m of masked.matchAll(re)) {
+    // Match on the original text (patterns may name string arguments such as "sh"), but only where the match starts in code.
+    for (const m of code.matchAll(re)) {
+      if (!inCode(m.index)) continue;
       const p = lines.position(m.index);
       findings.push({ rule: 'NATIVE_RISKY_CALL', title: 'Potentially risky system operation', category: 'security', severity, verification, file: file.path, line: p.line, column: p.column, excerpt: lines.lineText(p.line).trim(), rootCause: message, suggestion: 'Validate inputs and prefer safer APIs; confirm with a language-specific analyzer.', analyzer: 'native-pattern-rules' });
     }

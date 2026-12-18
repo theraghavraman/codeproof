@@ -22,7 +22,7 @@ function uploadPanel(S) {
   const langs = p ? Object.entries(p.files.reduce((acc, f) => { if (f.language) acc[f.language] = (acc[f.language] || 0) + 1; return acc; }, {})).sort((a, b) => b[1] - a[1]).slice(0, 8) : [];
   const running = S.scan.status === 'running';
   return `<section class="panel mb" aria-labelledby="upload-title"><div class="panel-head"><h3 id="upload-title">${icon('upload', 16)} Project input</h3>${badge('Processed in this browser', 'passed')}</div><div class="panel-body">
-  <div class="upload-box" id="drop-zone" tabindex="0" role="button" aria-label="Drop files, a folder or a ZIP archive here, or press Enter to choose files" data-action="open-files">${icon('upload', 30)}<strong>Drop source files, a folder or a ZIP archive</strong><span class="small">Single files, many files, nested folders and ZIP projects. Nothing is uploaded; files are read into this tab's memory.</span>
+  <div class="upload-box" id="drop-zone" role="region" aria-label="Project drop zone: drop files, a folder or a ZIP archive anywhere on the page, or choose them with the buttons" data-action="open-files">${icon('upload', 30)}<strong>Drop source files, a folder or a ZIP archive</strong><span class="small">Single files, many files, nested folders and ZIP projects. Nothing is uploaded; files are read into this tab's memory.</span>
   <div class="row wrap">${btn(icon('file', 14) + ' Files', 'open-files', 'ghost sm')}${btn(icon('folder', 14) + ' Folder', 'open-folder', 'ghost sm')}${btn(icon('layers', 14) + ' ZIP archive', 'open-zip', 'ghost sm')}${btn(icon('code', 14) + ' Use editor workspace', 'scan-workspace', 'ghost sm')}</div></div>
   <input id="zip-picker" class="hidden" type="file" accept=".zip,application/zip"><input id="folder-picker" class="hidden" type="file" webkitdirectory directory multiple><input id="files-picker" class="hidden" type="file" multiple>
   ${S.ingestError ? `<div class="warning-callout mt" role="alert"><b>${h(S.ingestError.title)}</b><br>${h(S.ingestError.message)}</div>` : ''}
@@ -37,14 +37,19 @@ function uploadPanel(S) {
   <div class="row wrap mt">${running ? btn(icon('stop') + ' Cancel scan', 'cancel-scan', 'danger') : btn(icon('scan') + (S.scan.result ? ' Rerun scan' : ' Start scan'), 'start-scan', 'primary')}${S.scan.result && !running ? btn(icon('download') + ' Export report', 'scan-tab-report', 'ghost') : ''}</div></div></section>`;
 }
 
+export function progressWidth(S) {
+  const sc = S.scan, total = sc.total || 0, done = sc.done || 0;
+  return sc.status === 'complete' ? 100 : total ? Math.min(100, Math.round((done / total) * 100)) : 15;
+}
+export const phaseItems = S => PHASES.map(([id, label]) => `<li class="phase ${h(S.scan.phases?.[id] || 'pending')}"><span class="phase-dot" aria-hidden="true"></span><span>${h(label)}</span><small>${h(S.scan.phases?.[id] || 'pending')}</small></li>`).join('');
+
 function progressPanel(S) {
   const sc = S.scan;
   if (sc.status === 'idle') return '';
-  const total = sc.total || 0, done = sc.done || 0;
-  const width = sc.status === 'complete' ? 100 : total ? Math.min(100, Math.round((done / total) * 100)) : 15;
+  const width = progressWidth(S);
   return `<section class="panel mb" aria-labelledby="progress-title"><div class="panel-head"><h3 id="progress-title">${icon('clock', 16)} Scan progress</h3>${badge(sc.status === 'running' ? 'Running' : sc.status === 'complete' ? 'Complete' : sc.status === 'cancelled' ? 'Cancelled' : 'Failed', sc.status === 'complete' ? 'passed' : sc.status === 'running' ? 'info' : 'failed')}</div><div class="panel-body">
-  <ol class="phases">${PHASES.map(([id, label]) => `<li class="phase ${h(sc.phases?.[id] || 'pending')}"><span class="phase-dot" aria-hidden="true"></span><span>${h(label)}</span><small>${h(sc.phases?.[id] || 'pending')}</small></li>`).join('')}</ol>
-  <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${width}" aria-label="Scan progress"><div style="width:${width}%"></div></div>
+  <ol class="phases" id="scan-phases">${phaseItems(S)}</ol>
+  <div class="progress" id="scan-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${width}" aria-label="Scan progress"><div style="width:${width}%"></div></div>
   <p class="small muted" id="scan-progress-label" aria-live="polite">${h(sc.label || '')}${sc.startedAt ? ` · started ${h(new Date(sc.startedAt).toLocaleTimeString())}` : ''}${sc.finishedAt ? ` · ${Math.round((sc.finishedAt - sc.startedAt) / 100) / 10} s` : ''}</p>
   ${sc.error ? `<div class="warning-callout" role="alert"><b>${h(sc.error.stage || 'Scan')} failed.</b> ${h(sc.error.message)}<br><span class="small">${h(sc.error.action || 'Partial results, if any, are shown below and marked incomplete.')}</span></div>` : ''}</div></section>`;
 }
@@ -87,7 +92,7 @@ export function findingDetail(f, S) {
   const list = items => (items?.length ? `<ul>${items.map(i => `<li>${h(i)}</li>`).join('')}</ul>` : '');
   const all = S.scan.result?.findings || [];
   return `<article class="finding-detail" aria-labelledby="fd-title"><div class="row wrap mb-sm">${severityBadge(f.severity)}${verificationBadge(f.verification)}${badge(CATEGORIES[f.category] || f.category, 'info')}${badge('confidence: ' + f.confidence, 'low')}</div>
-  <h3 id="fd-title">${h(f.title)}</h3><p class="code-ref">${h(f.id)} · ${h(f.rule)} · ${h(f.file || 'project-level')}${f.line ? `:${f.line}${f.column ? ':' + f.column : ''}` : ''}</p>
+  <h3 id="fd-title" tabindex="-1">${h(f.title)}</h3><p class="code-ref">${h(f.id)} · ${h(f.rule)} · ${h(f.file || 'project-level')}${f.line ? `:${f.line}${f.column ? ':' + f.column : ''}` : ''}</p>
   ${file && f.line ? codeContext(file.content, f.line) + (S.dirtyAfterScan?.has(f.file) ? '<p class="form-help">This file was edited after the scan; the context may have moved.</p>' : '') : f.excerpt ? `<pre class="test-detail">${h(f.excerpt)}</pre>` : ''}
   <dl class="detail-list">${field('Verification', h(f.verificationLabel))}${field('Root cause', h(f.rootCause))}${field('Trigger', h(f.trigger))}${f.reproduction?.length ? field('Reproduction', `<ol>${f.reproduction.map(r => `<li>${h(r)}</li>`).join('')}</ol>`) : ''}${field('Actual', f.actual ? `<code>${h(f.actual)}</code>` : '')}${field('Expected', f.expected ? `<code>${h(f.expected)}</code>` : '')}${field('Affected', f.affected?.length ? list(f.affected) : '')}${field('Suggested correction', h(f.suggestion))}${f.regressionTest ? field('Regression test', f.regressionTest.code ? `<pre class="test-detail regression" tabindex="0" aria-label="Generated regression test">${h(f.regressionTest.code)}</pre><p class="form-help">${h(f.regressionTest.note)} Save as <code>${h(f.regressionTest.path)}</code>; it fails until the defect is fixed.</p>` : `<p class="form-help">${h(f.regressionTest.note)}</p>`) : ''}${field('Evidence', list(f.evidence))}${field('Analyzer provenance', h(f.analyzers.join(', ')))}${f.related?.length ? field('Related findings', f.related.map(id => { const r = all.find(x => x.id === id); return `<button type="button" class="linklike" data-action="select-finding" data-id="${h(id)}">${h(id)}${r ? ' · ' + h(r.title.slice(0, 60)) : ''}</button>`; }).join('<br>')) : ''}</dl>
   <div class="row wrap mt">${file ? btn(icon('code', 14) + ' Open in editor', 'open-in-editor', 'ghost sm', `data-path="${h(f.file)}" data-line="${f.line || 1}"`) : ''}${btn(icon('copy', 14) + ' Copy reproduction', 'copy-finding', 'ghost sm', `data-id="${h(f.id)}"`)}${f.regressionTest?.code ? btn(icon('flask', 14) + ' Copy regression test', 'copy-regression', 'ghost sm', `data-id="${h(f.id)}"`) : ''}</div></article>`;
@@ -98,11 +103,14 @@ function findingsExplorer(S, findings, { title = 'Findings', idPrefix = 'f' } = 
   const filtered = filterFindings(findings, ff);
   const shown = filtered.slice(0, S.findingPage * 100);
   const selected = findings.find(f => f.id === S.selectedFindingId) || null;
-  const files = [...new Set(findings.map(f => f.file).filter(Boolean))].sort();
+  // The current file filter is always offered (it may come from the coverage tree for a file without
+  // findings), so it stays visible and can be cleared.
+  const files = [...new Set([...findings.map(f => f.file).filter(Boolean), ...(ff.file && ff.file !== 'all' ? [ff.file] : [])])].sort();
+  const anyFilter = ff.search !== '' || ['severity', 'category', 'verification', 'file', 'analyzer'].some(k => ff[k] && ff[k] !== 'all');
   const analyzers = [...new Set(findings.flatMap(f => f.analyzers))].sort();
   const select = (id, label, value, options) => `<label class="sr-only" for="${idPrefix}-${id}">${h(label)}</label><select class="form-control" id="${idPrefix}-${id}" data-filter="${id}">${options.map(([v, l]) => `<option value="${h(v)}" ${v === value ? 'selected' : ''}>${h(l)}</option>`).join('')}</select>`;
   return `<div class="filters row wrap mb-sm" role="group" aria-label="Filter ${h(title)}">${select('severity', 'Severity', ff.severity, [['all', 'All severities'], ...Object.entries(SEVERITY_LABELS)])}${select('verification', 'Verification', ff.verification, [['all', 'All verification classes'], ...Object.entries(VERIFICATION)])}${select('category', 'Category', ff.category, [['all', 'All categories'], ...Object.entries(CATEGORIES)])}${select('file', 'File', ff.file, [['all', 'All files'], ...files.map(f => [f, f])])}${select('analyzer', 'Analyzer', ff.analyzer, [['all', 'All analyzers'], ...analyzers.map(a => [a, a])])}<div class="finder"><label class="sr-only" for="${idPrefix}-search">Search findings</label><input id="${idPrefix}-search" data-filter="search" value="${h(ff.search)}" placeholder="Search title, rule, file or ID"></div></div>
-  <div class="split"><div><p class="small muted" aria-live="polite">${fmt(filtered.length)} of ${fmt(findings.length)} ${h(title.toLowerCase())}</p><ul class="finding-list" aria-label="${h(title)}">${shown.map(f => findingRow(f, f.id === S.selectedFindingId)).join('') || `<li class="blank">${icon('check', 24)}<strong>No findings match</strong>${findings.length ? 'Adjust the filters.' : 'None of the checks that ran produced a finding of this kind. Check coverage before concluding anything.'}</li>`}</ul>${filtered.length > shown.length ? btn(`Show more (${fmt(filtered.length - shown.length)} remaining)`, 'findings-more', 'ghost sm') : ''}</div><div class="detail-pane" id="finding-detail">${findingDetail(selected, S)}</div></div>`;
+  <div class="split"><div><p class="small muted" aria-live="polite">${fmt(filtered.length)} of ${fmt(findings.length)} ${h(title.toLowerCase())}</p><ul class="finding-list" aria-label="${h(title)}">${shown.map(f => findingRow(f, f.id === S.selectedFindingId)).join('') || `<li class="blank">${icon('check', 24)}<strong>No findings match</strong>${findings.length ? 'Adjust the filters.' : 'None of the checks that ran produced a finding of this kind. Check coverage before concluding anything.'}${anyFilter ? `<span class="row" style="justify-content:center;margin-top:10px">${btn(icon('x', 14) + ' Clear filters', 'clear-finding-filters', 'ghost sm', `data-prefix="${h(idPrefix)}"`)}</span>` : ''}</li>`}</ul>${filtered.length > shown.length ? btn(`Show more (${fmt(filtered.length - shown.length)} remaining)`, 'findings-more', 'ghost sm') : ''}</div><div class="detail-pane" id="finding-detail">${findingDetail(selected, S)}</div></div>`;
 }
 
 function summaryTab(S, r) {
@@ -200,7 +208,7 @@ export function buildTree(entries) {
 export function treeHtml(node, statusOf, counts, depth = 0) {
   const dirs = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
   const files = node.files.sort((a, b) => a.name.localeCompare(b.name));
-  return `<ul class="tree" role="${depth ? 'group' : 'tree'}">${dirs.map(d => `<li role="treeitem" aria-expanded="${depth < 2 ? 'true' : 'false'}"><details ${depth < 2 ? 'open' : ''}><summary>${icon('folder', 13)} ${h(d.name)}/${d.excluded ? ` ${badge(`excluded · ${d.excluded.count} files`, 'off')}` : ''}</summary>${d.excluded ? '' : treeHtml(d, statusOf, counts, depth + 1)}</details></li>`).join('')}${files.map(f => { const st = statusOf(f); const n = counts.get(f.path) || 0; return `<li role="treeitem"><button type="button" class="tree-file" data-action="tree-file" data-path="${h(f.path)}" title="${h(f.reason || st)}">${icon('file', 12)}<span class="file-name">${h(f.name)}</span>${badge(st, STATUS_BADGE[st] || 'info')}${n ? `<span class="count" aria-label="${n} findings">${n}</span>` : ''}</button></li>`; }).join('')}</ul>`;
+  return `<ul class="tree">${dirs.map(d => `<li><details ${depth < 2 ? 'open' : ''}><summary>${icon('folder', 13)} ${h(d.name)}/${d.excluded ? ` ${badge(`excluded · ${d.excluded.count} files`, 'off')}` : ''}</summary>${d.excluded ? '' : treeHtml(d, statusOf, counts, depth + 1)}</details></li>`).join('')}${files.map(f => { const st = statusOf(f); const n = counts.get(f.path) || 0; return `<li><button type="button" class="tree-file" data-action="tree-file" data-path="${h(f.path)}" title="${h(f.reason || st)}" aria-label="${h(`${f.path}, ${st}${n ? `, ${n} finding${n === 1 ? '' : 's'}` : ''}. Show its findings`)}">${icon('file', 12)}<span class="file-name">${h(f.name)}</span>${badge(st, STATUS_BADGE[st] || 'info')}${n ? `<span class="count" aria-label="${n} findings">${n}</span>` : ''}</button></li>`; }).join('')}</ul>`;
 }
 
 function coverageTab(S, r) {

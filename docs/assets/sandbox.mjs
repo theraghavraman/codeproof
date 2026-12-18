@@ -82,6 +82,7 @@ export async function loadVerifiedPyodideAssets({ baseUrl = new URL('../vendor/p
 }
 
 let sessionCounter = 0;
+const disposedError = session => Object.assign(new Error(session.cancelled ? 'Cancelled by user' : 'Sandbox disposed'), { name: session.cancelled ? 'AbortError' : 'SandboxDisposedError' });
 export class SandboxSession {
   constructor(kind) {
     this.kind = kind;
@@ -90,7 +91,9 @@ export class SandboxSession {
     this.listeners = new Set();
     this.onWindowMessage = this.onWindowMessage.bind(this);
     this.disposed = false;
+    this.cancelled = false;
     this.booted = null;
+    this.waiters = new Set();
   }
   onWindowMessage(event) {
     if (!this.frame || event.source !== this.frame.contentWindow) return;
@@ -103,18 +106,22 @@ export class SandboxSession {
   }
   listen(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   waitFor(predicate, ms, message) {
+    if (this.disposed) return Promise.reject(disposedError(this));
     return withDeadline(new Promise((resolve, reject) => {
+      const waiter = reason => { off(); this.waiters.delete(waiter); reject(reason); };
       const off = this.listen(p => {
-        if (p.type === 'worker-error' || p.type === 'init-error') { off(); reject(new Error(p.message || 'Sandbox worker failed')); }
-        else if (predicate(p)) { off(); resolve(p); }
+        if (p.type === 'worker-error' || p.type === 'init-error') { off(); this.waiters.delete(waiter); reject(new Error(p.message || 'Sandbox worker failed')); }
+        else if (predicate(p)) { off(); this.waiters.delete(waiter); resolve(p); }
       });
-      this.rejectWaiters = reason => { off(); reject(reason); };
+      this.waiters.add(waiter);
     }), ms, message);
   }
+  rejectWaiters(reason) { for (const waiter of [...this.waiters]) waiter(reason); this.waiters.clear(); }
   async start(workerSource, { bootMs = 6000 } = {}) {
     if (typeof document === 'undefined') throw new Error('Sandbox requires a browser document.');
     window.addEventListener('message', this.onWindowMessage);
-    this.booted = new Promise(resolve => { this.bootResolve = resolve; });
+    if (this.disposed) throw disposedError(this);
+    this.booted = new Promise((resolve, reject) => { this.bootResolve = resolve; this.bootReject = reject; });
     this.frame = document.createElement('iframe');
     this.frame.setAttribute('sandbox', 'allow-scripts');
     this.frame.setAttribute('aria-hidden', 'true');
@@ -125,6 +132,7 @@ export class SandboxSession {
     this.frame.src = new URL('../sandbox/run.html', import.meta.url).href;
     document.body.appendChild(this.frame);
     await withDeadline(this.booted, bootMs, 'Sandbox page did not start (it may be blocked by the browser or missing from the deployment).');
+    if (this.disposed) throw disposedError(this);
     const connected = this.waitFor(p => p.type === 'connected', bootMs, 'Sandbox worker did not start.');
     this.frame.contentWindow.postMessage({ signal: SIGNAL, type: 'init', session: this.session, workerSource }, '*');
     await connected;
@@ -133,11 +141,15 @@ export class SandboxSession {
     if (!this.frame) throw new Error('Sandbox is not running.');
     this.frame.contentWindow.postMessage({ signal: SIGNAL, type: 'forward', session: this.session, payload, transfer }, '*', transfer);
   }
-  dispose() {
+  // cancel: true marks the teardown as a user cancellation, so pending jobs report status 'cancelled'.
+  dispose({ cancel = false } = {}) {
     if (this.disposed) return;
     this.disposed = true;
+    if (cancel) this.cancelled = true;
     if (typeof window !== 'undefined') window.removeEventListener('message', this.onWindowMessage);
-    this.rejectWaiters?.(new Error('Sandbox disposed'));
+    const reason = disposedError(this);
+    this.bootReject?.(reason);
+    this.rejectWaiters(reason);
     this.listeners.clear();
     this.frame?.remove();
     this.frame = null;
@@ -163,8 +175,9 @@ export async function runSandboxJob(session, job, deadlineMs, onEvent) {
     if (p.type === 'job-error') return { status: 'error', error: p.error?.message || 'Sandbox job failed', durationMs: Math.round(performance.now() - started), partial };
     return { status: 'completed', result: p.result, durationMs: Math.round(performance.now() - started), partial };
   } catch (error) {
+    const cancelled = session.cancelled || error.name === 'AbortError';
     session.dispose();
-    return { status: error.name === 'TimeoutError' ? 'timeout' : 'error', error: error.message, durationMs: Math.round(performance.now() - started), partial };
+    return { status: error.name === 'TimeoutError' ? 'timeout' : cancelled ? 'cancelled' : 'error', error: cancelled ? 'Cancelled by user' : error.message, durationMs: Math.round(performance.now() - started), partial };
   } finally { off(); }
 }
 
@@ -176,7 +189,9 @@ export class ProjectRuntime {
     this.sessions = new Set();
     this.cancelled = false;
   }
-  cancel() { this.cancelled = true; for (const s of this.sessions) s.dispose(); this.sessions.clear(); }
+  cancel() { this.cancelled = true; for (const s of this.sessions) s.dispose({ cancel: true }); this.sessions.clear(); }
+  // A job that was interrupted by cancel() is reported as 'cancelled', never as a sandbox error.
+  failure(error) { return this.cancelled ? { status: 'cancelled', error: 'Cancelled by user', partial: { tests: [], cases: [] } } : { status: 'error', error: error.message, partial: { tests: [], cases: [] } }; }
   track(session) { this.sessions.add(session); return session; }
   async run({ jobs, modules, python }, { onProgress } = {}) {
     const started = performance.now();
@@ -193,8 +208,9 @@ export class ProjectRuntime {
       const session = this.track(new SandboxSession('javascript'));
       let outcome;
       try { await session.start(jsWorkerSource); outcome = await runSandboxJob(session, { ...job, modules }, job.deadlineMs, () => {}); }
-      catch (error) { outcome = { status: 'error', error: error.message, partial: { tests: [], cases: [] } }; }
+      catch (error) { outcome = this.failure(error); }
       finally { session.dispose(); this.sessions.delete(session); }
+      if (this.cancelled && outcome.status === 'error') outcome = { ...outcome, status: 'cancelled', error: 'Cancelled by user' };
       results.push(toResult('js', job, outcome));
       done++; tick(`JavaScript ${job.type}: ${job.entry || job.id}`);
     };
@@ -224,7 +240,8 @@ export class ProjectRuntime {
         if (overBudget()) { extraBlocked.push({ engine: 'python', type: job.type, path: job.path || job.entry || null, reason: 'Runtime budget exhausted before this job ran.' }); continue; }
         let outcome;
         try { const active = await ensure(); tick(`Python ${job.type}: ${job.path || job.entry || ''}`); outcome = await runSandboxJob(active, job, job.deadlineMs, () => {}); }
-        catch (error) { outcome = { status: 'error', error: error.message, partial: { tests: [], cases: [] } }; session?.dispose(); }
+        catch (error) { outcome = this.failure(error); session?.dispose(); }
+        if (this.cancelled && outcome.status === 'error') outcome = { ...outcome, status: 'cancelled', error: 'Cancelled by user' };
         results.push(toResult('python', job, outcome));
         done++;
       }

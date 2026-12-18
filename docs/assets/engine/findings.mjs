@@ -81,11 +81,14 @@ export function makeFinding(input) {
   return f;
 }
 
+export const copyFinding = f => ({ ...f, analyzers: [...(f.analyzers || [])], evidence: [...(f.evidence || [])], affected: [...(f.affected || [])], related: [...(f.related || [])], relatedKeys: [...(f.relatedKeys || [])], reproduction: [...(f.reproduction || [])], tags: [...(f.tags || [])] });
+
 export class FindingRegistry {
   constructor() { this.byKey = new Map(); }
   key(f) { return `${f.file || '<project>'}|${f.line || 0}|${f.dedupeKey || f.rule}`; }
   add(input) {
-    const f = input.verificationLabel ? input : makeFinding(input);
+    // Already-normalized findings are copied so merging and finalize() never mutate the caller's objects.
+    const f = input.verificationLabel ? copyFinding(input) : makeFinding(input);
     const key = this.key(f);
     const existing = this.byKey.get(key);
     if (!existing) { this.byKey.set(key, f); return f; }

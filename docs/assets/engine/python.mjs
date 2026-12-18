@@ -2,7 +2,7 @@
 // lines, bracket depth, INDENT/DEDENT) drives structural syntax checks, an outline of definitions/imports
 // for integration analysis, and token-based rules. Full grammar validation is delegated to CPython's own
 // compile() when the optional in-browser Pyodide runtime runs; these checks are labeled accordingly.
-import { LineIndex } from './util.mjs';
+import { LineIndex, isSensitiveName } from './util.mjs';
 import { secretFindings, todoFindings } from './text-rules.mjs';
 
 const STRING_PREFIX = /^(?:[rRbBuUfF]|[rR][bBfF]|[bBfF][rR])?$/;
@@ -33,7 +33,13 @@ export function tokenizePython(src) {
       if (style && indentStyle && style !== indentStyle) errors.push({ kind: 'TabError', message: `Indentation uses ${style}s here but ${indentStyle}s elsewhere in the file.`, ...at(i), potential: true });
       if (style && !indentStyle) indentStyle = style;
       const top = indents[indents.length - 1];
-      if (width > top) { indents.push(width); push('INDENT', '', i, j); }
+      if (width > top) {
+        // An indented line must follow a block header, i.e. a logical line ending in ':'.
+        let k = tokens.length - 1;
+        while (k >= 0 && (tokens[k].type === 'NEWLINE' || tokens[k].type === 'COMMENT')) k--;
+        if (k < 0 || tokens[k].type !== 'OP' || tokens[k].value !== ':') errors.push({ kind: 'IndentationError', message: 'unexpected indent', ...at(j) });
+        indents.push(width); push('INDENT', '', i, j);
+      }
       else if (width < top) {
         while (indents.length && width < indents[indents.length - 1]) { indents.pop(); push('DEDENT', '', j, j); }
         if (width !== indents[indents.length - 1]) { errors.push({ kind: 'IndentationError', message: 'unindent does not match any outer indentation level', ...at(j) }); indents.push(width); }
@@ -50,7 +56,7 @@ export function tokenizePython(src) {
     if (c === '#') { const end = src.indexOf('\n', i); push('COMMENT', src.slice(i, end < 0 ? src.length : end), i, end < 0 ? src.length : end); i = end < 0 ? src.length : end; continue; }
     if (c === '\\' && (src[i + 1] === '\n' || (src[i + 1] === '\r' && src[i + 2] === '\n'))) { i += src[i + 1] === '\r' ? 3 : 2; continue; }
     // Identifiers, keywords and string prefixes.
-    const idMatch = /^[A-Za-z_À-￿][\wÀ-￿]*/.exec(src.slice(i, i + 200));
+    const idMatch = /^[\p{XID_Start}_][\p{XID_Continue}]*/u.exec(src.slice(i, i + 200));
     if (idMatch) {
       const word = idMatch[0];
       const next = src[i + word.length];
@@ -71,8 +77,9 @@ export function tokenizePython(src) {
     }
     const op = /^(?:\*\*=|\/\/=|>>=|<<=|:=|->|\*\*|\/\/|<<|>>|<=|>=|==|!=|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|@=|\.\.\.|[-+*/%@&|^~<>=.,:;!])/.exec(src.slice(i, i + 4));
     if (op) { push('OP', op[0], i, i + op[0].length); i += op[0].length; continue; }
-    errors.push({ kind: 'SyntaxError', message: `invalid character '${c}' (U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')})`, ...at(i) });
-    i++;
+    const cp = src.codePointAt(i), ch = String.fromCodePoint(cp);
+    errors.push({ kind: 'SyntaxError', message: `invalid character '${ch}' (U+${cp.toString(16).toUpperCase().padStart(4, '0')})`, ...at(i) });
+    i += ch.length;
   }
   for (const b of brackets) errors.push({ kind: 'SyntaxError', message: `'${b.ch}' was never closed`, line: b.line, column: b.column });
   if (tokens.length && tokens[tokens.length - 1].type !== 'NEWLINE') push('NEWLINE', '', src.length, src.length);
@@ -81,22 +88,60 @@ export function tokenizePython(src) {
   return { tokens, errors, lines };
 
   function readString(start, prefix) {
-    const q = src[start];
-    const triple = src.slice(start, start + 3) === q.repeat(3);
-    const raw = /r/i.test(prefix);
-    let j = start + (triple ? 3 : 1);
-    for (;;) {
-      if (j >= src.length) { errors.push({ kind: 'SyntaxError', message: triple ? 'unterminated triple-quoted string literal' : 'unterminated string literal', ...at(start - prefix.length) }); break; }
-      const ch = src[j];
-      if (ch === '\\' && (!raw || src[j + 1] === q || src[j + 1] === '\\')) { j += 2; continue; }
-      if (ch === '\\' && raw) { j++; continue; }
-      if (!triple && (ch === '\n' || ch === '\r')) { errors.push({ kind: 'SyntaxError', message: 'unterminated string literal', ...at(start - prefix.length) }); break; }
-      if (triple ? src.slice(j, j + 3) === q.repeat(3) : ch === q) { j += triple ? 3 : 1; break; }
-      j++;
-    }
+    const j = scanString(start, prefix);
     push('STRING', src.slice(start - prefix.length, j), start - prefix.length, j);
     tokens[tokens.length - 1].prefix = prefix.toLowerCase();
     return j;
+  }
+  // Returns the offset after the string literal at `start`; f-string replacement fields are scanned as
+  // expressions, so they may hold nested strings with the same quote (Python 3.12+, PEP 701).
+  function scanString(start, prefix) {
+    const q = src[start];
+    const triple = src.slice(start, start + 3) === q.repeat(3);
+    const raw = /r/i.test(prefix), fstr = /f/i.test(prefix);
+    let j = start + (triple ? 3 : 1);
+    for (;;) {
+      if (j >= src.length) { errors.push({ kind: 'SyntaxError', message: triple ? 'unterminated triple-quoted string literal' : 'unterminated string literal', ...at(start - prefix.length) }); return j; }
+      const ch = src[j];
+      if (ch === '\\' && (!raw || src[j + 1] === q || src[j + 1] === '\\')) { j += 2; continue; }
+      if (ch === '\\' && raw) { j++; continue; }
+      if (!triple && (ch === '\n' || ch === '\r')) { errors.push({ kind: 'SyntaxError', message: 'unterminated string literal', ...at(start - prefix.length) }); return j; }
+      if (triple ? src.slice(j, j + 3) === q.repeat(3) : ch === q) return j + (triple ? 3 : 1);
+      if (fstr && ch === '{') {
+        if (src[j + 1] === '{') { j += 2; continue; }
+        const before = errors.length, end = scanField(j + 1);
+        if (end < 0) { if (errors.length === before) errors.push({ kind: 'SyntaxError', message: "f-string: expecting '}'", ...at(j) }); return src.length; }
+        j = end; continue;
+      }
+      j++;
+    }
+  }
+  // Scans an f-string replacement field from just after '{'; returns the offset after its '}' or -1.
+  function scanField(k) {
+    let depth = 0, spec = false;
+    while (k < src.length) {
+      const ch = src[k];
+      if (spec) {
+        if (ch === '{') { const end = scanField(k + 1); if (end < 0) return -1; k = end; continue; }
+        if (ch === '}') return k + 1;
+        k++; continue;
+      }
+      if (ch === '"' || ch === "'") {
+        let p = k; while (p > 0 && /[rRbBuUfF]/.test(src[p - 1]) && k - p < 2) p--;
+        const pre = /^[\p{XID_Continue}]$/u.test(src[p - 1] || '') ? '' : src.slice(p, k);
+        const before = errors.length;
+        k = scanString(k, STRING_PREFIX.test(pre) ? pre : '');
+        if (errors.length > before) return -1;
+        continue;
+      }
+      if (ch === '#') return -1;
+      if (OPEN[ch]) depth++;
+      else if (CLOSE[ch]) { if (!depth) { if (ch === '}') return k + 1; return -1; } depth--; }
+      else if (!depth && ch === ':') spec = true;
+      else if (!depth && ch === '!' && src[k + 1] !== '=') { k += 2; spec = src[k] === ':'; if (spec) k++; else if (src[k] === '}') return k + 1; continue; }
+      k++;
+    }
+    return -1;
   }
 }
 
@@ -173,21 +218,22 @@ export function outlinePython(file, tokenized) {
       const close = open >= 0 ? matchingClose(t, open) : -1;
       const params = open >= 0 && close > open ? parseParams(t.slice(open + 1, close)) : [];
       const arrow = t.findIndex((x, k) => k > close && x.value === '->');
-      const returns = arrow >= 0 ? t.slice(arrow + 1, t.length - 1).map(x => x.value).join('') : null;
+      const bodyColon = arrow >= 0 ? t.findIndex((x, k) => k > arrow && x.value === ':' && x.depth === nameTok.depth) : -1;
+      const returns = arrow >= 0 ? t.slice(arrow + 1, bodyColon > arrow ? bodyColon : t.length - 1).map(x => x.value).join('') : null;
       const owner = scope[scope.length - 1];
-      const fn = { name: nameTok.value, line: nameTok.line, column: nameTok.column, params, returns, async: isAsync, decorators: pendingDecorators, topLevel: !scope.length, className: owner?.kind === 'class' ? owner.name : null, level: st.level };
+      const fn = { name: nameTok.value, line: nameTok.line, column: nameTok.column, params, returns, async: isAsync, decorators: pendingDecorators, topLevel: !scope.length, className: owner?.kind === 'class' ? owner.name : null, level: st.level, scopeId: owner ? `${owner.kind}@${owner.line}` : 'module' };
       outline.functions.push(fn);
       if (!scope.length) outline.assignments.add(fn.name);
       if (pendingDecorators.length && !scope.length) outline.decorated.add(fn.name);
       if (fn.name === '__getattr__' && !scope.length) outline.hasGetattr = true;
-      scope.push({ kind: 'def', name: fn.name, level: st.level, fn });
+      scope.push({ kind: 'def', name: fn.name, level: st.level, line: fn.line, fn });
       pendingDecorators = [];
       continue;
     }
     if (head?.value === 'class' && t[1]?.type === 'NAME') {
       outline.classes.push({ name: t[1].value, line: t[1].line, topLevel: !scope.length, bases: t.slice(2, t.findIndex(x => x.value === ':')).map(x => x.value).join('') });
       if (!scope.length) outline.assignments.add(t[1].value);
-      scope.push({ kind: 'class', name: t[1].value, level: st.level });
+      scope.push({ kind: 'class', name: t[1].value, level: st.level, line: t[1].line });
       pendingDecorators = [];
       continue;
     }
@@ -231,16 +277,34 @@ export function outlinePython(file, tokenized) {
     }
     if (!scope.length) {
       // Module-level assignment targets: NAME (, NAME)* = ... / NAME: T = ...
-      const eq = t.findIndex(x => x.type === 'OP' && (x.value === '=' || x.value === ':') && x.depth === 0);
-      if (eq > 0 && t.slice(0, eq).every(x => x.type === 'NAME' || x.value === ',' || x.value === '(' || x.value === ')')) for (const x of t.slice(0, eq)) if (x.type === 'NAME') outline.assignments.add(x.value);
+      // Module-level targets, including chained assignments (a = b = 0) and annotated names (a: int = 0).
+      const isTarget = seg => seg.length && seg.every(x => x.type === 'NAME' || x.value === ',' || x.value === '(' || x.value === ')' || x.value === '*');
+      const firstOp = t.find(x => x.type === 'OP' && (x.value === '=' || x.value === ':') && x.depth === 0);
+      if (firstOp?.value === ':' && t[0].type === 'NAME' && t[1] === firstOp) outline.assignments.add(t[0].value);
+      else if (firstOp?.value === '=' && t[0].type !== 'KEYWORD') {
+        let seg = [];
+        for (const x of t) {
+          if (x.type === 'OP' && x.value === '=' && x.depth === 0) { if (isTarget(seg)) for (const y of seg) if (y.type === 'NAME') outline.assignments.add(y.value); seg = []; } else seg.push(x);
+        }
+      }
       if (first.value === '__all__') {
         const strs = t.filter(x => x.type === 'STRING').map(literalText);
         outline.all = strs;
       }
       if (first.value === 'if' && t.some(x => x.value === '__name__') && t.some(x => x.type === 'STRING' && literalText(x) === '__main__')) outline.mainGuard = true;
-      if (['for', 'with'].includes(first.value)) {
-        const asIdx = t.findIndex(x => x.value === 'as' || x.value === 'in');
-        for (const x of t.slice(1, asIdx > 0 ? asIdx : 1)) if (x.type === 'NAME') outline.assignments.add(x.value);
+      const kw = first.value === 'async' ? t[1]?.value : first.value, kwAt = first.value === 'async' ? 1 : 0;
+      if (kw === 'for') {
+        const inIdx = t.findIndex(x => x.value === 'in' && x.depth === first.depth);
+        for (const x of t.slice(kwAt + 1, inIdx > 0 ? inIdx : kwAt + 1)) if (x.type === 'NAME') outline.assignments.add(x.value);
+      }
+      if (kw === 'with') {
+        // Targets follow each "as" up to the next item separator or the header's colon.
+        for (let k = kwAt + 1; k < t.length; k++) {
+          if (t[k].value !== 'as') continue;
+          const d = t[k].depth;
+          for (k++; k < t.length && !((t[k].value === ',' || t[k].value === ')') && t[k].depth <= d) && !(t[k].value === ':' && t[k].depth === first.depth); k++) if (t[k].type === 'NAME') outline.assignments.add(t[k].value);
+          k--;
+        }
       }
       if (['try', 'if', 'else', 'elif', 'except', 'finally', 'while', 'for', 'with'].includes(first.value)) scope.length = 0;
     }
@@ -354,7 +418,7 @@ export function analyzePythonFile(file) {
     }
   }
   // Token-level rules.
-  const securityContext = k => { for (let j = k; j >= Math.max(0, k - 12); j--) if (tokens[j].type === 'NAME' && /token|secret|passw|salt|nonce|otp|session|api_?key|csrf/i.test(tokens[j].value)) return tokens[j].value; return null; };
+  const securityContext = k => { for (let j = k; j >= Math.max(0, k - 12); j--) if (tokens[j].type === 'NAME' && isSensitiveName(tokens[j].value)) return tokens[j].value; return null; };
   for (let k = 0; k < tokens.length; k++) {
     const t = tokens[k], n1 = tokens[k + 1], prev = tokens[k - 1];
     if (t.type !== 'NAME' && t.type !== 'KEYWORD') continue;
@@ -368,7 +432,7 @@ export function analyzePythonFile(file) {
     if (dotted === 'yaml.load' && n1?.value === '(') {
       const close = matchingClose(tokens, k + 1);
       const inner = tokens.slice(k + 2, close).map(x => x.value).join('');
-      if (!/Loader=(?:yaml\.)?(?:Safe|CSafe|Base)Loader/.test(inner)) emit('PY_YAML_LOAD', tokens[k - 2]);
+      if (!/(?:Loader=|^[^,]+,)(?:yaml\.)?(?:Safe|CSafe|Base)Loader(?:,|$)/.test(inner)) emit('PY_YAML_LOAD', tokens[k - 2]);
     }
     if (/^(?:os\.system|os\.popen|subprocess\.(?:getoutput|getstatusoutput))$/.test(dotted) && n1?.value === '(') emit('PY_SHELL', tokens[k - 2], { rootCause: `${dotted}() runs its argument through a shell.` });
     if (t.value === 'shell' && n1?.value === '=' && tokens[k + 2]?.value === 'True') emit('PY_SHELL', t, { title: 'subprocess call with shell=True', rootCause: 'shell=True passes the command through /bin/sh, so interpolated input can inject commands.' });
@@ -401,15 +465,19 @@ export function analyzePythonFile(file) {
       if (mutable) emit('PY_MUTABLE_DEFAULT', p, { title: `Mutable default argument "${p.name}=${p.defaultText}"`, rootCause: `The default ${p.defaultText} is created once when "def ${fn.name}" runs and shared by every call, so mutations leak between calls.`, trigger: `Call ${fn.name}() twice without passing ${p.name} and mutate it in between.` });
     }
   }
-  // Duplicate definitions in the same scope, and __init__ returning values.
+  // Duplicate definitions in the same scope (not in mutually exclusive if/else or try/except branches),
+  // and __init__ returning values.
+  const paths = branchPaths(statements);
   const scopes = new Map();
   for (const fn of outline.functions) {
-    const key = `${fn.className || ''}|${fn.level}|${fn.topLevel}`;
-    const names = scopes.get(key) || new Map();
+    const names = scopes.get(fn.scopeId) || new Map();
     const overload = fn.decorators.some(d => /overload|setter|getter|deleter|register|property|\.(?:setter|deleter)/.test(d));
-    if (names.has(fn.name) && !overload && !names.get(fn.name).overload) emit('PY_DUPLICATE_DEF', fn, { title: `"${fn.name}" is defined more than once`, rootCause: `"${fn.name}" was already defined on line ${names.get(fn.name).line}; the later definition replaces it.` });
-    names.set(fn.name, { line: fn.line, overload });
-    scopes.set(key, names);
+    const path = paths.get(fn.line) || [];
+    const prev = (names.get(fn.name) || []).filter(p => !exclusiveBranches(p.path, path));
+    const last = prev[prev.length - 1];
+    if (last && !overload && !last.overload) emit('PY_DUPLICATE_DEF', fn, { title: `"${fn.name}" is defined more than once`, rootCause: `"${fn.name}" was already defined on line ${last.line}; the later definition replaces it.` });
+    names.set(fn.name, [...(names.get(fn.name) || []), { line: fn.line, overload, path }]);
+    scopes.set(fn.scopeId, names);
   }
   for (const st of statements) {
     if (st.tokens[0].value !== 'return' || st.tokens.length < 2) continue;
@@ -422,6 +490,42 @@ export function analyzePythonFile(file) {
     functions: outline.functions.filter(f => !f.className).map(f => ({ name: f.name, params: f.params.filter(p => p.kind === 'positional' && !['self', 'cls'].includes(p.name)).length, paramInfo: f.params, file: file.path, line: f.line, topLevel: f.topLevel, exported: f.topLevel && !f.name.startsWith('_'), decorators: f.decorators, async: f.async, returns: f.returns })),
     parse: { parser: 'python-tokenizer', ok: !blocking, notes: ['Structural tokenizer checks only; full grammar validation needs CPython (Pyodide runtime).'] },
   };
+}
+
+// For each def (keyed by the line of its name), the chain of enclosing branches: [{chain, branch, kind}].
+const CHAIN_START = new Set(['if', 'try', 'match', 'for', 'while']);
+const CHAIN_CONTINUE = new Set(['elif', 'else', 'except', 'finally']);
+function branchPaths(statements) {
+  const out = new Map(), stack = [], lastChain = new Map();
+  let chains = 0;
+  for (const { tokens: t, level } of statements) {
+    while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+    const kw = t[0].value === 'async' ? t[1]?.value : t[0].value;
+    if (kw === 'def' || kw === 'class') {
+      const name = t[t[0].value === 'async' ? 2 : 1];
+      if (kw === 'def' && name) out.set(name.line, stack.map(({ chain, branch, kind, type }) => ({ chain, branch, kind, type })));
+      stack.push({ level, chain: -1, branch: 0, kind: kw, type: kw });
+      continue;
+    }
+    let entry = null;
+    const softMatch = kw === 'match' && t[0].type === 'NAME' && t.length > 2 && t[t.length - 1].value === ':' && !['=', '.', ',', ':', ')', ']'].includes(t[1].value);
+    if ((t[0].type === 'KEYWORD' && CHAIN_START.has(kw)) || softMatch) { const chain = ++chains; lastChain.set(level, { chain, type: kw, branch: 0 }); entry = { level, chain, branch: 0, kind: kw, type: kw }; }
+    else if (t[0].type === 'KEYWORD' && CHAIN_CONTINUE.has(kw) && lastChain.has(level)) { const c = lastChain.get(level); c.branch++; entry = { level, chain: c.chain, branch: c.branch, kind: kw, type: c.type }; }
+    else if (kw === 'case' && t[0].type === 'NAME') { const m = lastChain.get(level - 1); if (m?.type === 'match') { m.branch++; entry = { level, chain: m.chain, branch: m.branch, kind: 'case', type: 'match' }; } }
+    else if (kw === 'with') entry = { level, chain: -1, branch: 0, kind: 'with', type: 'with' };
+    if (entry && t[t.length - 1].value === ':') stack.push(entry);
+  }
+  return out;
+}
+// Two definitions are exclusive when they sit in different branches of one if/elif/else or match chain,
+// or in a try body/else and an except handler (or two different handlers) of one try statement.
+function exclusiveBranches(a, b) {
+  for (const x of a) for (const y of b) {
+    if (x.chain < 0 || x.chain !== y.chain || x.branch === y.branch) continue;
+    if (x.type === 'if' || x.type === 'match') return true;
+    if (x.type === 'try' && (x.kind === 'except' || y.kind === 'except') && x.kind !== 'finally' && y.kind !== 'finally') return true;
+  }
+  return false;
 }
 
 function isLambdaColon(tokens, colon) {

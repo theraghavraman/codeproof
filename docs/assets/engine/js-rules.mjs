@@ -1,7 +1,7 @@
 // Per-file JavaScript/TypeScript analysis: parsing, AST rules, and extraction of the facts that the
 // project-level analyzers need (imports, exports, functions, environment-variable reads).
 import { parseJavaScript, parseWithTypeScript, walk, looksLikeJsx } from './estree.mjs';
-import { LineIndex } from './util.mjs';
+import { LineIndex, isSensitiveName } from './util.mjs';
 import { secretFindings, todoFindings } from './text-rules.mjs';
 
 export const JS_RULES = {
@@ -53,7 +53,7 @@ const SQL_START = /^\s*(?:select|insert|update|delete|with|replace|merge|create|
 const SQL_METHODS = new Set(['query', 'execute', 'raw', 'prepare', 'queryRaw', '$queryRawUnsafe', '$executeRawUnsafe', 'unsafe', 'sql']);
 const REQUEST_INPUT = /^(?:req|request|ctx|context)\.(?:params|query|body|headers|cookies|request\.(?:body|query))\b/;
 const FS_METHODS = new Set(['readFile', 'readFileSync', 'createReadStream', 'writeFile', 'writeFileSync', 'appendFile', 'appendFileSync', 'unlink', 'unlinkSync', 'rm', 'rmSync', 'readdir', 'readdirSync', 'open', 'openSync', 'stat', 'statSync', 'createWriteStream', 'sendFile', 'download']);
-const SENSITIVE_NAME = /token|secret|passw|salt|nonce|otp|session|api_?key|apikey|csrf|auth|credential/i;
+const NORM_SKIP = new Set(['loc', 'start', 'end', 'range', 'raw', 'parenthesized', 'typeAnnotation', 'typeText', 'leadingComments', 'trailingComments', 'returnType']);
 const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
 const TOP_LEVEL_WRAPPERS = new Set(['Program', 'ExportNamedDeclaration', 'ExportDefaultDeclaration', 'VariableDeclaration', 'VariableDeclarator', 'ExpressionStatement', 'AssignmentExpression']);
 
@@ -184,8 +184,12 @@ export function analyzeJsFile(file, { ts } = {}) {
 
 function runAstRules({ ast, code, emit, comments, file, functions, imports, exportsInfo, envKeys }) {
   const text = node => code.slice(node.start, node.end);
-  const norm = node => text(node).replace(/\s+/g, '');
+  // Structural comparison key: the node tree without positions or raw spellings, so string contents keep their whitespace.
+  const keyCache = new WeakMap();
+  const norm = node => { if (!node) return ''; let k = keyCache.get(node); if (k === undefined) { k = JSON.stringify(node, (key, v) => (NORM_SKIP.has(key) ? undefined : typeof v === 'bigint' ? `${v}n` : v instanceof RegExp ? String(v) : v)); keyCache.set(node, k); } return k; };
+  let codeLines;
   const usesChildProcess = /\bchild_process\b/.test(code);
+  const shellExec = usesChildProcess ? childProcessShellCalls(ast) : null;
   const fnStack = [];
   const exportedLocals = new Set();
   const hasCommentInside = node => comments.some(cm => cm.start >= node.start && cm.end <= node.end) || /\/\/|\/\*/.test(text(node));
@@ -334,7 +338,7 @@ function runAstRules({ ast, code, emit, comments, file, functions, imports, expo
         if (name === 'insertAdjacentHTML' && args[1] && !isStaticString(args[1])) emit('JS_INNERHTML', node, { rootCause: 'insertAdjacentHTML parses its argument as HTML.' });
         if (/^document\.writeln?$/.test(path || '') && args[0] && !isStaticString(args[0])) emit('JS_INNERHTML', node, { rootCause: 'document.write parses its argument as HTML.' });
         if (name === 'html' && node.callee.type === 'MemberExpression' && node.callee.object.type === 'CallExpression' && ['$', 'jQuery'].includes(calleeName(node.callee.object.callee)) && args[0] && !isStaticString(args[0])) emit('JS_INNERHTML', node, { severity: 'medium', rootCause: 'jQuery .html() parses its argument as HTML.' });
-        if ((name === 'exec' || name === 'execSync') && usesChildProcess && args[0] && isDynamicString(args[0])) emit('JS_COMMAND_INJECTION', node, { rootCause: `${name} runs its argument through a shell, and the command string is assembled dynamically.` });
+        if (shellExec?.(node.callee) && args[0] && isDynamicString(args[0])) emit('JS_COMMAND_INJECTION', node, { rootCause: `${name} runs its argument through a shell, and the command string is assembled dynamically.` });
         if (['spawn', 'spawnSync', 'execFile', 'execFileSync'].includes(name) && usesChildProcess && args.some(a => a.type === 'ObjectExpression' && a.properties.some(p => (p.key?.name ?? p.key?.value) === 'shell' && p.value?.type === 'Literal' && p.value.value === true))) emit('JS_SHELL_TRUE', node);
         if (SQL_METHODS.has(name) && args[0] && !isStaticString(args[0]) && SQL_START.test(leadingString(args[0])) && (args[0].type === 'TemplateLiteral' || args[0].type === 'BinaryExpression')) emit('JS_SQL_INJECTION', node, { rootCause: 'The SQL text is assembled from interpolated values instead of bound parameters.' });
         if (FS_METHODS.has(name) && args.some(a => refsRequest(a))) emit('JS_PATH_TRAVERSAL', node, { rootCause: `${name} receives a path built from request input.` });
@@ -342,12 +346,16 @@ function runAstRules({ ast, code, emit, comments, file, functions, imports, expo
         if (name === 'redirect' && /^(?:res|response|reply|ctx)\./.test(path || '') && args.some(a => refsRequest(a))) emit('JS_OPEN_REDIRECT', node);
         if (name === 'createHash' && /^(?:md5|sha1|md4)$/i.test(staticString(args[0]) || '')) emit('JS_WEAK_HASH', node, { rootCause: `${staticString(args[0])} is broken for collision resistance; acceptable only for non-security checksums.` });
         if (name === 'createCipher' || (name === 'createCipheriv' && /-ecb$/i.test(staticString(args[0]) || ''))) emit('JS_WEAK_CRYPTO', node);
-        if (path === 'Math.random' && SENSITIVE_NAME.test(contextName(ancestors))) emit('JS_INSECURE_RANDOM', node, { rootCause: `Math.random is not cryptographically secure but feeds "${contextName(ancestors)}".` });
+        if (path === 'Math.random' && isSensitiveName(contextName(ancestors))) emit('JS_INSECURE_RANDOM', node, { rootCause: `Math.random is not cryptographically secure but feeds "${contextName(ancestors)}".` });
         if (name === 'postMessage' && args.length >= 2 && staticString(args[1]) === '*' && node.callee.type === 'MemberExpression') emit('JS_POSTMESSAGE_STAR', node);
         if (name === 'forEach' && node.callee.type === 'MemberExpression' && isFunctionNode(args[0]) && args[0].async) emit('JS_ASYNC_FOREACH', node);
         if (ARRAY_CALLBACK_METHODS.has(name) && node.callee.type === 'MemberExpression' && isFunctionNode(args[0]) && args[0].body?.type === 'BlockStatement' && !args[0].generator && !containsOwnReturn(args[0])) emit('JS_ARRAY_CALLBACK_RETURN', args[0], { rootCause: `The callback passed to .${name}() has a block body without a return statement, so it always yields undefined.` });
-        if ((path === 'console.log' || path === 'console.debug') && parent?.type === 'ExpressionStatement') emit('JS_CONSOLE', node, { autofix: 'remove-console' });
-        else if (path === 'console.log' || path === 'console.debug') emit('JS_CONSOLE', node);
+        if (path === 'console.log' || path === 'console.debug') {
+          // The autofix deletes the whole line, so offer it only for a standalone, single-line statement in a statement list.
+          const holder = ancestors[ancestors.length - 2];
+          const standalone = parent?.type === 'ExpressionStatement' && ['BlockStatement', 'Program', 'SwitchCase'].includes(holder?.type) && parent.loc.start.line === parent.loc.end.line && (codeLines ??= code.split('\n'))[parent.loc.start.line - 1]?.trim() === text(parent).trim();
+          emit('JS_CONSOLE', node, standalone ? { autofix: 'remove-console' } : {});
+        }
         break;
       }
       case 'AssignmentExpression': {
@@ -401,7 +409,7 @@ function runAstRules({ ast, code, emit, comments, file, functions, imports, expo
             else seen.set(key, cur.loc.start.line);
           }
         }
-        if (node.alternate && node.consequent && node.alternate.type !== 'IfStatement' && norm(node.consequent) === norm(node.alternate) && norm(node.consequent).length > 2) emit('JS_IDENTICAL_BRANCHES', node);
+        if (node.alternate && node.consequent && node.alternate.type !== 'IfStatement' && norm(node.consequent) === norm(node.alternate) && text(node.consequent).replace(/\s+/g, '').length > 2) emit('JS_IDENTICAL_BRANCHES', node);
         checkCondition(node.test);
         break;
       }
@@ -430,7 +438,7 @@ function runAstRules({ ast, code, emit, comments, file, functions, imports, expo
       case 'CatchClause':
         if (node.body?.body?.length === 0 && !hasCommentInside(node.body)) emit('JS_EMPTY_CATCH', node);
         break;
-      case 'DebuggerStatement': emit('JS_DEBUGGER', node, { autofix: 'remove-debugger' }); break;
+      case 'DebuggerStatement': emit('JS_DEBUGGER', node, ['BlockStatement', 'Program', 'SwitchCase'].includes(parent?.type) && (codeLines ??= code.split('\n'))[node.loc.start.line - 1]?.trim() === text(node).trim() ? { autofix: 'remove-debugger' } : {}); break;
       case 'BlockStatement': case 'Program': case 'SwitchCase': checkUnreachable(node.type === 'SwitchCase' ? node.consequent : node.body); break;
       default: break;
     }
@@ -469,17 +477,44 @@ function runAstRules({ ast, code, emit, comments, file, functions, imports, expo
   function checkOffByOne(node) {
     const t = node.test;
     if (!t || t.type !== 'BinaryExpression') return;
-    let index = null, arrayText = null, reverse = false;
-    if (t.operator === '<=' && t.left.type === 'Identifier' && t.right.type === 'MemberExpression' && calleeName(t.right) === 'length') { index = t.left.name; arrayText = norm(t.right.object); }
+    let index = null, arrayNode = null, reverse = false;
+    if (t.operator === '<=' && t.left.type === 'Identifier' && t.right.type === 'MemberExpression' && calleeName(t.right) === 'length') { index = t.left.name; arrayNode = t.right.object; }
     if (t.operator === '>=' && t.left.type === 'Identifier' && t.right.type === 'Literal' && t.right.value === 0) {
       const init = node.init?.type === 'VariableDeclaration' ? node.init.declarations[0]?.init : node.init?.type === 'AssignmentExpression' ? node.init.right : null;
-      if (init?.type === 'MemberExpression' && calleeName(init) === 'length') { index = t.left.name; arrayText = norm(init.object); reverse = true; }
+      if (init?.type === 'MemberExpression' && calleeName(init) === 'length') { index = t.left.name; arrayNode = init.object; reverse = true; }
     }
     if (!index) return;
+    const arrayText = text(arrayNode).replace(/\s+/g, ''), arrayKey = norm(arrayNode);
     let accessed = false;
-    walk(node.body, n => { if (accessed) return false; if (n.type === 'MemberExpression' && n.computed && n.property.type === 'Identifier' && n.property.name === index && norm(n.object) === arrayText) accessed = true; return undefined; });
+    walk(node.body, n => { if (accessed) return false; if (n.type === 'MemberExpression' && n.computed && n.property.type === 'Identifier' && n.property.name === index && norm(n.object) === arrayKey) accessed = true; return undefined; });
     if (accessed) emit('JS_OFF_BY_ONE', t, { rootCause: reverse ? `The loop starts at ${arrayText}.length, so the first iteration reads ${arrayText}[${arrayText}.length], which is undefined.` : `The loop runs while ${index} <= ${arrayText}.length, so the last iteration reads ${arrayText}[${arrayText}.length], which is undefined.`, trigger: `Any non-empty ${arrayText}.` });
   }
+}
+
+// Returns a predicate telling whether a callee is child_process exec/execSync (not, say, RegExp.prototype.exec).
+const CP_SPEC = /^(?:node:)?child_process$/;
+const SHELL_EXEC = new Set(['exec', 'execSync']);
+function childProcessShellCalls(ast) {
+  const ns = new Set(), fns = new Set();
+  const isCpRequire = n => n?.type === 'CallExpression' && n.callee?.type === 'Identifier' && n.callee.name === 'require' && CP_SPEC.test(staticString(n.arguments[0]) || '');
+  const isCpMember = n => n?.type === 'MemberExpression' && SHELL_EXEC.has(calleeName(n)) && (isCpRequire(n.object) || (n.object.type === 'Identifier' && ns.has(n.object.name)));
+  const isShell = callee => { const c = callee?.type === 'ChainExpression' ? callee.expression : callee; return (c?.type === 'Identifier' && fns.has(c.name)) || isCpMember(c); };
+  walk(ast, node => {
+    if (node.type === 'ImportDeclaration' && CP_SPEC.test(staticString(node.source) || '')) {
+      for (const sp of node.specifiers || []) {
+        if (sp.type === 'ImportSpecifier') { if (SHELL_EXEC.has(sp.imported?.name ?? sp.imported?.value)) fns.add(sp.local.name); } else ns.add(sp.local.name);
+      }
+    }
+    if (node.type === 'VariableDeclarator' && node.init) {
+      const init = node.init.type === 'AwaitExpression' ? node.init.argument : node.init;
+      if (isCpRequire(init)) {
+        if (node.id.type === 'Identifier') ns.add(node.id.name);
+        else if (node.id.type === 'ObjectPattern') for (const p of node.id.properties) if (p.type === 'Property' && SHELL_EXEC.has(p.key?.name ?? p.key?.value)) for (const n of collectPatternNames(p.value)) fns.add(n);
+      } else if (node.id.type === 'Identifier' && (isCpMember(init) || (init.type === 'CallExpression' && calleeName(init.callee) === 'promisify' && isShell(init.arguments[0])))) fns.add(node.id.name);
+    }
+    return undefined;
+  });
+  return isShell;
 }
 
 function computeComplexity(fnNode) {

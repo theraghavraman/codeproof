@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<meta name="color-scheme" content="light"/>
-<meta name="theme-color" content="#f5f7fb"/>
+<meta name="color-scheme" content="light dark"/>
+<meta name="theme-color" content="#f5f7fb" media="(prefers-color-scheme: light)"/>
+<meta name="theme-color" content="#0f1720" media="(prefers-color-scheme: dark)"/>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; child-src 'self' blob:; manifest-src 'self'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"/>
 <meta name="referrer" content="no-referrer"/>
 <meta name="description" content="CodeProof — browser-only code verification: per-file and whole-project analysis, sandboxed tests, coverage you can audit, and evidence reports. Nothing is uploaded."/>
@@ -14,6 +15,8 @@
 </head>
 <body>
 <div id="app"><p class="boot-note">Loading CodeProof&hellip; If this message does not go away, the page was probably opened directly from your disk (a <code>file://</code> address). Browsers block the app's scripts there. Use the published GitHub Pages link, or run <code>python3 -m http.server 8000 --directory docs</code> and open <code>http://localhost:8000</code>.</p></div>
+<div class="toast-wrap" id="toast-wrap" aria-live="polite"></div>
+<div class="drop-overlay" id="drop-overlay" hidden><div class="drop-overlay-card">Drop files, a folder or a ZIP archive to import and scan it</div></div>
 <script type="module" src="./assets/app.mjs"></script>
 </body>
 </html>
