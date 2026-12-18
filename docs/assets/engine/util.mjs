@@ -88,7 +88,7 @@ export const SECRET_PATTERNS = [
   { id: 'stripe-live-key', regex: /\b[rs]k_live_[A-Za-z0-9]{16,}\b/g, confidence: 'high' },
   { id: 'google-api-key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/g, confidence: 'high' },
   { id: 'openai-style-key', regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b/g, confidence: 'medium' },
-  { id: 'private-key-block', regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----/g, confidence: 'high' },
+  { id: 'private-key-block', regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----(?=[\s\S]{0,300}?[A-Za-z0-9+/]{40})/g, confidence: 'high' },
 ];
 const ASSIGNMENT_SECRET = /\b([A-Za-z0-9_]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)[A-Za-z0-9_]*)["']?\s*[:=]\s*(["'`])([^"'`\n]{8,})\2/gi;
 const PLACEHOLDER = /^(?:x+|\*+|\.+|changeme|change[_-]?me|password|secret|example|sample|dummy|test|testing|placeholder|your[_-].*|<.*>|\$\{.*\}|\{\{.*\}\}|%\(.*\)s|process\.env.*|null|undefined|none|todo|redacted|[a-z]+_here)$/i;
@@ -112,7 +112,8 @@ export function findSecrets(text) {
 export function maskSecret(value) {
   const s = String(value);
   if (s.length <= 6) return '*'.repeat(s.length);
-  return `${s.slice(0, 4)}${'*'.repeat(Math.min(12, s.length - 4))}…(${s.length} chars)`;
+  const shown = s.length < 16 ? 2 : 4; // never reveal more than a small share of a short value
+  return `${s.slice(0, shown)}${'*'.repeat(Math.min(12, s.length - shown))}…(${s.length} chars)`;
 }
 
 // Redacts anything that looks like a credential from free text before it leaves an analyzer.

@@ -20,7 +20,7 @@ test('all eight application sections render without throwing',async()=>{
  const click=root.events.get('click');
  assert.equal(typeof click,'function');
  const routes=['inspector','runner','tests','evidence','fixes','projects','teams','workspace'];
- const match={inspector:'Code Inspector',runner:'Safe Execution Lab',tests:'Automated Test Lab',evidence:'Evidence & Authorship',fixes:'Fix & Verify',projects:'Project Explorer',teams:'Team Policies & PR Checks',workspace:'Trust the evidence'};
+ const match={inspector:'Code Inspector',runner:'Safe Execution Lab',tests:'Automated Test Lab',evidence:'Evidence Reports',fixes:'Fix & Verify',projects:'Project Explorer',teams:'Team Policies & PR Checks',workspace:'Trust the evidence'};
  for(const view of routes){
   const node={dataset:{action:'navigate',view},classList:{contains:()=>false},closest:()=>node};
   await click({target:node,preventDefault(){}});

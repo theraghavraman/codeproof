@@ -58,13 +58,15 @@ if (policyText !== null) {
 }
 
 // Walk the checkout without following symlinks; excluded directories are recorded, not read.
+// Rules may be written as "dist", "dist/" or "./dist"; compare them in one form.
+const ignoreRules = policy.ignorePaths.map(v => v.trim().split('\\').join('/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '')).filter(Boolean);
 const entries = [];
 async function walk(dir) {
   for (const item of await readdir(dir, { withFileTypes: true })) {
     const abs = join(dir, item.name), p = relative(root, abs).split('\\').join('/');
     if (item.isSymbolicLink()) { entries.push({ path: p, isSymlink: true, size: 0 }); continue; }
     if (item.isDirectory()) {
-      if (policy.ignorePaths.some(v => p === v || p.startsWith(v + '/') || p.split('/').includes(v))) { entries.push({ path: p + '/', isDirectory: true, size: 0 }); continue; }
+      if (ignoreRules.some(v => p === v || p.startsWith(v + '/') || p.split('/').includes(v))) { entries.push({ path: p + '/', isDirectory: true, size: 0 }); continue; }
       await walk(abs);
       continue;
     }

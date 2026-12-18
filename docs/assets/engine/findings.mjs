@@ -151,5 +151,5 @@ export function filterFindings(findings, { severity, category, file, verificatio
     (!verification || verification === 'all' || f.verification === verification) &&
     (!file || file === 'all' || f.file === file || (f.affected || []).includes(file)) &&
     (!analyzer || analyzer === 'all' || f.analyzers.includes(analyzer)) &&
-    (!q || `${f.title} ${f.rule} ${f.rootCause} ${f.file} ${f.id}`.toLowerCase().includes(q)));
+    (!q || `${f.title} ${f.rule} ${f.rootCause} ${f.file || ''} ${f.id}`.toLowerCase().includes(q)));
 }

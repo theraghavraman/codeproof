@@ -94,7 +94,7 @@ export function reportSarif(scan) {
       results: scan.findings.map(f => ({
         ruleId: f.rule,
         level: SARIF_LEVEL[f.severity] || 'warning',
-        message: { text: `${f.title}. ${f.rootCause}`.slice(0, 2000) },
+        message: { text: [f.title, f.rootCause].filter(Boolean).map(t => String(t).trim().replace(/[.!?]?$/, '.')).join(' ').slice(0, 2000) },
         locations: f.file ? [{ physicalLocation: { artifactLocation: { uri: fileUri(f.file) }, region: { startLine: f.line || 1, startColumn: f.column || 1 } } }] : [],
         partialFingerprints: { codeproofId: f.id },
         properties: { verification: f.verification, confidence: f.confidence, category: f.category, analyzers: f.analyzers },

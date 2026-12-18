@@ -2,6 +2,19 @@
 
 ## Unreleased — reliability, accessibility and polish pass
 
+### Second polish pass
+- Dark mode: the top bar now uses the theme's `--topbar` colour instead of staying white (Safari gets the prefixed blur too).
+- Test runs no longer reuse stale compiled code after a same-length edit in the middle of a file (the cache key now hashes the full source).
+- `ignorePaths` rules written as `dist/`, `./dist` or with backslashes now match in the browser scan, folder drops, the live inspector and the CI CLI.
+- Directory paths with a trailing slash no longer get a spurious "Path was normalized" warning.
+- SARIF messages read as one sentence: no `Title. ` with an empty cause, no doubled periods.
+- Searching findings for "null" no longer matches project-level findings; project-level findings show "Project" instead of `null:null`.
+- Short secrets reveal at most two characters when masked.
+- The downloaded `CODEPROOF-INTEGRATION.md` note on missing TypeScript libs now has real line breaks instead of literal `\n`.
+- Fewer false positives: async callbacks to `.map()`/`.filter()` (they always return a promise), `typeof x > "u"` minifier idioms, `<= length` loops whose body checks the last index on purpose, and documentation placeholders after a `BEGIN PRIVATE KEY` header.
+- Page labels: roadmap "MVP 01…05" eyebrows replaced with "Verify · …" and "Scale · …"; the evidence page is titled "Evidence Reports" to match the sidebar.
+- New regression tests in `tests/polish.test.mjs`.
+
 ### Analyzers
 - Console/debugger autofix only offered where removing the line can't change behaviour (no more `if` swallowing the next statement, no more deleting a second statement on the same line).
 - `JS_COMMAND_INJECTION` only fires on real `child_process` bindings (aliases, destructuring and promisify included), not on `RegExp.prototype.exec`.

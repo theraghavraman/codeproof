@@ -26,7 +26,7 @@ export function normalizePath(raw) {
   const normalized = segments.join('/');
   if (normalized.length > MAX_PATH_LENGTH) return { ok: false, reason: `Path exceeds ${MAX_PATH_LENGTH} characters.` };
   const warnings = [];
-  if (normalized !== raw.replace(/\\/g, '/').replace(/^\.\//, '')) warnings.push('Path was normalized (separators, Unicode NFC or redundant segments).');
+  if (normalized !== raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/$/, '')) warnings.push('Path was normalized (separators, Unicode NFC or redundant segments).');
   if (segments.some(s => WINDOWS_RESERVED.test(s))) warnings.push('Contains a name reserved on Windows (for example CON or NUL).');
   if (segments.some(s => /[ .]$/.test(s))) warnings.push('A path segment ends with a space or dot, which Windows cannot represent.');
   return { ok: true, path: normalized, isDirectory, warnings };
@@ -53,9 +53,13 @@ export function joinRelative(baseDir, specifier) {
   return parts.join('/');
 }
 
+// Policy rules may be written as "dist", "dist/", "./dist" or "src\\gen"; compare them in one form.
+export const normalizeIgnoreRule = rule => String(rule ?? '').trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+
 export function isIgnoredByPolicy(path, ignorePaths = []) {
   const segments = path.split('/');
-  for (const rule of ignorePaths) {
+  for (const raw of ignorePaths) {
+    const rule = normalizeIgnoreRule(raw);
     if (!rule) continue;
     if (path === rule || path.startsWith(rule + '/') || segments.includes(rule)) return rule;
   }
