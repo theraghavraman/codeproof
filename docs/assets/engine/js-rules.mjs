@@ -48,6 +48,7 @@ export const JS_RULES = {
 
 const VALID_TYPEOF = new Set(['undefined', 'object', 'boolean', 'number', 'string', 'function', 'symbol', 'bigint']);
 const COMPARE_OPS = new Set(['==', '===', '!=', '!==', '<', '>', '<=', '>=']);
+const EQUALITY_OPS = new Set(['==', '===', '!=', '!==']);
 const ARRAY_CALLBACK_METHODS = new Set(['map', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex', 'some', 'every', 'reduce', 'reduceRight', 'flatMap', 'sort', 'toSorted']);
 const SQL_START = /^\s*(?:select|insert|update|delete|with|replace|merge|create|drop|alter|truncate)\b/i;
 const SQL_METHODS = new Set(['query', 'execute', 'raw', 'prepare', 'queryRaw', '$queryRawUnsafe', '$executeRawUnsafe', 'unsafe', 'sql']);
@@ -349,7 +350,7 @@ function runAstRules({ ast, code, emit, comments, file, functions, imports, expo
         if (path === 'Math.random' && isSensitiveName(contextName(ancestors))) emit('JS_INSECURE_RANDOM', node, { rootCause: `Math.random is not cryptographically secure but feeds "${contextName(ancestors)}".` });
         if (name === 'postMessage' && args.length >= 2 && staticString(args[1]) === '*' && node.callee.type === 'MemberExpression') emit('JS_POSTMESSAGE_STAR', node);
         if (name === 'forEach' && node.callee.type === 'MemberExpression' && isFunctionNode(args[0]) && args[0].async) emit('JS_ASYNC_FOREACH', node);
-        if (ARRAY_CALLBACK_METHODS.has(name) && node.callee.type === 'MemberExpression' && isFunctionNode(args[0]) && args[0].body?.type === 'BlockStatement' && !args[0].generator && !containsOwnReturn(args[0])) emit('JS_ARRAY_CALLBACK_RETURN', args[0], { rootCause: `The callback passed to .${name}() has a block body without a return statement, so it always yields undefined.` });
+        if (ARRAY_CALLBACK_METHODS.has(name) && node.callee.type === 'MemberExpression' && isFunctionNode(args[0]) && args[0].body?.type === 'BlockStatement' && !args[0].generator && !args[0].async && !containsOwnReturn(args[0])) emit('JS_ARRAY_CALLBACK_RETURN', args[0], { rootCause: `The callback passed to .${name}() has a block body without a return statement, so it always yields undefined.` });
         if (path === 'console.log' || path === 'console.debug') {
           // The autofix deletes the whole line, so offer it only for a standalone, single-line statement in a statement list.
           const holder = ancestors[ancestors.length - 2];
@@ -423,7 +424,7 @@ function runAstRules({ ast, code, emit, comments, file, functions, imports, expo
           if (isNaNNode(left) || isNaNNode(right)) emit('JS_NAN_COMPARE', node);
           if (op !== '!==' && op !== '!=' && left.type !== 'Literal' && norm(left) === norm(right) && !/\(/.test(text(left))) emit('JS_SELF_COMPARE', node);
           const typeofSide = left.type === 'UnaryExpression' && left.operator === 'typeof' ? right : right.type === 'UnaryExpression' && right.operator === 'typeof' ? left : null;
-          if (typeofSide && isStaticString(typeofSide) && !VALID_TYPEOF.has(staticString(typeofSide))) emit('JS_INVALID_TYPEOF', node, { title: `Invalid typeof comparison with "${staticString(typeofSide)}"`, rootCause: `typeof never returns "${staticString(typeofSide)}", so this comparison is constant.` });
+          if (typeofSide && EQUALITY_OPS.has(op) && isStaticString(typeofSide) && !VALID_TYPEOF.has(staticString(typeofSide))) emit('JS_INVALID_TYPEOF', node, { title: `Invalid typeof comparison with "${staticString(typeofSide)}"`, rootCause: `typeof never returns "${staticString(typeofSide)}", so this comparison is constant.` });
         }
         if ((op === '==' || op === '!=') && !(left.type === 'Literal' && left.value === null) && !(right.type === 'Literal' && right.value === null)) emit('JS_LOOSE_EQ', node);
         break;
@@ -486,8 +487,11 @@ function runAstRules({ ast, code, emit, comments, file, functions, imports, expo
     if (!index) return;
     const arrayText = text(arrayNode).replace(/\s+/g, ''), arrayKey = norm(arrayNode);
     let accessed = false;
+    let guarded = false;
     walk(node.body, n => { if (accessed) return false; if (n.type === 'MemberExpression' && n.computed && n.property.type === 'Identifier' && n.property.name === index && norm(n.object) === arrayKey) accessed = true; return undefined; });
-    if (accessed) emit('JS_OFF_BY_ONE', t, { rootCause: reverse ? `The loop starts at ${arrayText}.length, so the first iteration reads ${arrayText}[${arrayText}.length], which is undefined.` : `The loop runs while ${index} <= ${arrayText}.length, so the last iteration reads ${arrayText}[${arrayText}.length], which is undefined.`, trigger: `Any non-empty ${arrayText}.` });
+    // A body that compares the index with the length itself handles the extra iteration on purpose.
+    if (!reverse) walk(node.body, n => { if (guarded) return false; if (n.type === 'BinaryExpression' && COMPARE_OPS.has(n.operator) && [n.left, n.right].some(s => s.type === 'Identifier' && s.name === index) && [n.left, n.right].some(s => s.type === 'MemberExpression' && calleeName(s) === 'length' && norm(s.object) === arrayKey)) guarded = true; return undefined; });
+    if (accessed && !guarded) emit('JS_OFF_BY_ONE', t, { rootCause: reverse ? `The loop starts at ${arrayText}.length, so the first iteration reads ${arrayText}[${arrayText}.length], which is undefined.` : `The loop runs while ${index} <= ${arrayText}.length, so the last iteration reads ${arrayText}[${arrayText}.length], which is undefined.`, trigger: `Any non-empty ${arrayText}.` });
   }
 }
 

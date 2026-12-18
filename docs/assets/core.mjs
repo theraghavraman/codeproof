@@ -7,6 +7,7 @@ import { analyzeConfigFile } from './engine/config.mjs';
 import { makeFinding, sortFindings } from './engine/findings.mjs';
 import { estimateProjectAuthorship } from './engine/authorship.mjs';
 import { detectLanguage } from './engine/detect.mjs';
+import { normalizeIgnoreRule } from './engine/paths.mjs';
 
 export const APP_VERSION = '2.0.0';
 export const severityOrder = ['critical', 'high', 'medium', 'low', 'info'];
@@ -32,7 +33,7 @@ export const lengthInBytes = string => new TextEncoder().encode(string).length;
 export function acceptedPath(path,policy=defaultPolicy) {
   const p=path.replace(/\\/g,'/').replace(/^\.\//,'');
   if(!p||p.startsWith('/')||/^[A-Za-z]:/.test(p)||p.split('/').includes('..')||p.split('/').includes(''))return false;
-  if(policy.ignorePaths.some(part=>p===part||p.startsWith(part+'/')||p.split('/').includes(part)))return false;
+  if(policy.ignorePaths.map(normalizeIgnoreRule).some(part=>part&&(p===part||p.startsWith(part+'/')||p.split('/').includes(part))))return false;
   return languageFromPath(p)!==null;
 }
 export function validateWorkspace(files,policy=defaultPolicy){
